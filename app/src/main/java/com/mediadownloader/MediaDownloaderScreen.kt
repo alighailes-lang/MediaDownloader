@@ -1,184 +1,211 @@
-package com.mediadownloader
+﻿package com.mediadownloader
 
-import androidx.compose.foundation.BorderStyle
-import androidx.foundation.semantics.isFocusTarget
-import androidx.foundation.interaction.PressedInteraction
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.MeasurePolicy
-import androidx.compose.ui.layout.contentPadding
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.*,
-    androidx.compose.ui.text.input.*
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.em
-import androidx.compose.ui.unit.textUnitSp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MediaDownloaderScreen(
-    initialUrl: String? = null,
-    onUrlSelected: (String) -> Unit = {},
-    progressCallback: (String) -> Unit = {},
-    errorCallback: (String) -> Unit = {},
-    updateCallback: () -> Unit = {}
-) {
-    var urlInput by remember { mutableStateOf(initialUrl ?? "") }
-    var mode by remember { mutableStateOf(DownloadMode.YOUTUBE_BEST) }
-    var status by remember { mutableStateOf("") }
-    var progress by remember { mutableStateOf(0f) }
-    var isCanceling by remember { mutableStateOf(false) }
-    var showErrors by remember { mutableStateOf(false) }
-    var errorList by remember { mutableStateOf<List<String>>(emptyList()) }
-
+fun MediaDownloaderScreen(initialUrl: String = "") {
     val context = LocalContext.current
-    val painter = rememberPainterResource(R.drawable.ic_launcher_foreground)
+    val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
+
+    var urlText by remember { mutableStateOf(initialUrl) }
+    var selectedPlatform by remember { mutableStateOf("Auto") }
+    var isRunning by remember { mutableStateOf(false) }
+    var progress by remember { mutableFloatStateOf(0f) }
+    var statusText by remember { mutableStateOf("Ready") }
+    var errors by remember { mutableStateOf(emptyList<String>()) }
+
+    LaunchedEffect(initialUrl) {
+        if (initialUrl.isNotBlank()) urlText = initialUrl
+    }
+
+    LaunchedEffect(Unit) {
+        errors = AppLogger.getLastErrors(5)
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(16.dp),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterStart
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Spacer(modifier = Modifier.height(16.dp))
-
         Text(
-            text = "MediaDownloader",
-            style = MaterialTheme.typography.h4,
-            modifier = Modifier.align(Alignment.Start)
+            text = "Media Downloader",
+            style = MaterialTheme.typography.headlineMedium
         )
-
-        Spacer(modifier = Modifier.height(8.dp))
 
         OutlinedTextField(
-            value = urlInput,
-            onValueChange = { urlInput = it },
-            label = { Text("URL") },
-            leadingIcon = { Icon(Icons.Default.Link, contentDescription = null) },
-            trailingIcon = {
-                if (urlInput.isNotEmpty()) {
-                    Button(
-                        onClick = { urlInput = "" },
-                        modifier = Modifier.padding(4.dp),
-                        content = { Text("Clear") }
-                    )
-                } else {
-                    Button(
-                        onClick = { /* paste from clipboard */ },
-                        modifier = Modifier.padding(4.dp),
-                        content = { Text("Paste") }
-                    )
-                }
-            },
-            modifier = Modifier
-                .fillMaxWidth(0.8f)
-                .border(BorderStroke(1.dp, MaterialTheme.colorScheme.outline))
-                .clip(shape = MaterialTheme.shapes.medium)
+            value = urlText,
+            onValueChange = { urlText = it },
+            label = { Text("Paste URL or shared text") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = false,
+            maxLines = 3
         )
-
-        Spacer(modifier = Modifier.height(8.dp))
 
         Row(
-            modifier = Modifier.fillMaxWidth(0.8f),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             OutlinedButton(
-                onClick = { /* handle TikTok */ },
-                modifier = Modifier.width(120.dp),
-                content = { Text("TikTok") }
-            )
-            OutlinedButton(
-                onClick = { /* handle YouTube */ },
-                modifier = Modifier.width(120.dp),
-                content = { Text("YouTube") }
-            )
-            OutlinedButton(
-                onClick = { /* handle Facebook */ },
-                modifier = Modifier.width(120.dp),
-                content = { Text("Facebook") }
-            )
-        }
-
-        Spacer(modifier = Modifier.height(8.dp))
-
-        OutlinedButton(
-            onClick = { downloadUrl(urlInput, mode) },
-            modifier = Modifier.fillMaxWidth(0.8f),
-            content = { Text("Download") }
-        )
-
-        if (isCanceling) {
-            Button(
-                onClick = { isCanceling = false; cancelDownload() },
-                modifier = Modifier.fillMaxWidth(0.8f),
-                content = { Text("Cancelling...") }
-            )
-        }
-
-        Spacer(modifier = Modifier.height(8.dp))
-
-        if (progress > 0) {
-            Column(
-                modifier = Modifier.fillMaxWidth(0.8f),
-                verticalArrangement = Arrangement.Center
+                onClick = {
+                    val clip = clipboard.getText()?.text
+                    if (!clip.isNullOrBlank()) urlText = clip
+                },
+                modifier = Modifier.weight(1f)
             ) {
-                Text(
-                    text = "Progress: ${progress.formatPercent()}",
-                    style = MaterialTheme.typography.body1
-                )
-                CircularProgressBarRangeIndeterminate(
-                    progressCap = ProgressBarRangeIndeterminateProgressCap.Round,
-                    modifier = Modifier.width(48.dp).height(48.dp)
+                Text("Paste")
+            }
+            OutlinedButton(
+                onClick = {
+                    urlText = ""
+                    statusText = "Ready"
+                },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Clear")
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            listOf("Auto", "TikTok", "YouTube", "WebPage").forEach { label ->
+                FilterChip(
+                    selected = selectedPlatform == label,
+                    onClick = { selectedPlatform = label },
+                    label = { Text(label) }
                 )
             }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Button(
+                onClick = {
+                    val raw = urlText.trim()
+                    if (raw.isBlank()) {
+                        statusText = "Please enter a URL first"
+                        return@Button
+                    }
+                    isRunning = true
+                    progress = 0f
+                    statusText = "Starting..."
+                    scope.launch {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                val extracted = UrlNormalizer.extractUrls(raw).firstOrNull() ?: raw
+                                val normalized = UrlNormalizer.normalize(extracted)
+                                if (selectedPlatform == "WebPage") {
+                                    WebPageArchiver.saveComplete(normalized)
+                                    withContext(Dispatchers.Main) {
+                                        statusText = "WebPage saved to Documents/MediaDownloader_WebPages"
+                                        progress = 1f
+                                    }
+                                } else {
+                                    withContext(Dispatchers.Main) {
+                                        statusText = "Prepared: "
+                                        progress = 1f
+                                    }
+                                }
+                            }
+                        } catch (e: Exception) {
+                            val msg = e.message ?: "Unknown error"
+                            AppLogger.log(msg)
+                            errors = AppLogger.getLastErrors(5)
+                            statusText = "Error: "
+                        } finally {
+                            isRunning = false
+                        }
+                    }
+                },
+                enabled = !isRunning,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Download")
+            }
 
-        if (showErrors) {
-            OutlinedTextField(
-                value = "",
-                onValueChange = {},
-                label = { Text("Last 5 Errors") },
-                readOnly = true,
-                maxLines = 3,
-                modifier = Modifier
-                    .fillMaxWidth(0.8f)
-                    .border(BorderStroke(1.dp, Color.Red))
-                    .clip(shape = MaterialTheme.shapes.medium)
+            OutlinedButton(
+                onClick = {
+                    isRunning = false
+                    statusText = "Cancelled"
+                },
+                enabled = isRunning,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Cancel")
+            }
+        }
+
+        if (isRunning || progress > 0f) {
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = Modifier.fillMaxWidth()
+            )
+            Text(
+                text = "% - ",
+                style = MaterialTheme.typography.bodyMedium
+            )
+        } else {
+            Text(
+                text = statusText,
+                style = MaterialTheme.typography.bodyMedium
             )
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
-
         OutlinedButton(
-            onClick = { updateCallback() },
-            modifier = Modifier.fillMaxWidth(0.8f),
-            content = { Text("Update yt-dlp") }
-        )
+            onClick = {
+                scope.launch {
+                    statusText = "Updating yt-dlp..."
+                    try {
+                        withContext(Dispatchers.IO) {
+                            DownloadEngine.updateYoutubeDL()
+                        }
+                        statusText = "yt-dlp updated"
+                    } catch (e: Exception) {
+                        val msg = e.message ?: "Update failed"
+                        AppLogger.log(msg)
+                        errors = AppLogger.getLastErrors(5)
+                        statusText = "Update error: "
+                    }
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Update yt-dlp")
+        }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        if (errors.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "Recent Errors:",
+                style = MaterialTheme.typography.titleSmall
+            )
+            errors.forEach { err ->
+                Text(
+                    text = "• ",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+        }
     }
-}
-
-private fun downloadUrl(url: String, mode: DownloadMode) {
-    // Background download logic
-    withContext(Dispatchers.IO) {
-        // Simulate download
-        // In real implementation, use DownloadEngine
-    }
-}
-
-private fun cancelDownload() {
-    // Cancel download logic
 }
