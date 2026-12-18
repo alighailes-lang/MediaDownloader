@@ -1,83 +1,99 @@
-package com.mediadownloader
+﻿package com.mediadownloader
 
-class DownloadEngine(
-    private val storageDir: java.io.File,
-    progressCallback: (DownloadTask) -> Unit = {},
-    cancelCallback: (String) -> Unit = {}
-) {
-    private val ytDl = YoutubeDL.getInstance()
-    private val ffmpeg = FFmpeg.getInstance()
-    private val aria2c = Aria2c.getInstance("0.17.4")
+import android.content.Context
+import android.os.Environment
+import com.yausername.aria2c.Aria2c
+import com.yausername.ffmpeg.FFmpeg
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
+import java.io.File
 
-    init {
-        ytDl.initialize()
-        ffmpeg.initialize()
-        aria2c.initialize()
-        java.io.File(System.getProperty("user.dir"), "Documents/MediaDownloader_WebPages").mkdirs()
+object DownloadEngine {
+    private var initialized = false
+
+    fun init(context: Context) {
+        if (initialized) return
+        try {
+            YoutubeDL.getInstance().init(context.applicationContext)
+            FFmpeg.getInstance().init(context.applicationContext)
+            Aria2c.getInstance().init(context.applicationContext)
+            initialized = true
+        } catch (e: Exception) {
+            AppLogger.log("Init error: ")
+        }
     }
 
-    fun startDownload(task: DownloadTask) {
-        val mode = task.mode
-        val url = task.url
+    fun getOutputDir(mode: DownloadMode): File {
+        val movies = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
+        val music = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
+        val dir = when (mode) {
+            DownloadMode.TIKTOK_BEST, DownloadMode.TIKTOK_SPLIT -> File(movies, "MediaDownloader_TikTok")
+            DownloadMode.YOUTUBE_MP3, DownloadMode.YOUTUBE_M4A -> File(music, "MediaDownloader_Music")
+            DownloadMode.FACEBOOK_BEST -> File(movies, "MediaDownloader_Social")
+            else -> File(movies, "MediaDownloader_Videos")
+        }
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
 
-        val outputDir = when (mode) {
-            DownloadMode.TIKTOK_BEST -> File(storageDir, "Movies/MediaDownloader_TikTok")
-            DownloadMode.TIKTOK_SPLIT -> File(storageDir, "Movies/MediaDownloader_Splits")
-            DownloadMode.TIKTOK_PREPARE -> File(storageDir, "Movies/MediaDownloader_Videos")
-            DownloadMode.TIKTOK_MP3 -> File(storageDir, "Music/MediaDownloader_Music")
-            DownloadMode.YOUTUBE_BEST -> File(storageDir, "Movies/MediaDownloader_Videos")
-            DownloadMode.YOUTUBE_RESOLUTION -> File(storageDir, "Movies/MediaDownloader_Videos")
-            DownloadMode.YOUTUBE_MP3 -> File(storageDir, "Music/MediaDownloader_Music")
-            DownloadMode.YOUTUBE_M4A -> File(storageDir, "Music/MediaDownloader_Music")
-            DownloadMode.YOUTUBE_PLAYLIST -> File(storageDir, "Movies/MediaDownloader_Playlists")
-            DownloadMode.YOUTUBE_TRIM -> File(storageDir, "Movies/MediaDownloader_Videos")
-            DownloadMode.YOUTUBE_THUMBNAIL -> File(storageDir, "Pictures/MediaDownloader_Thumbs")
-            DownloadMode.YOUTUBE_COMPRESS -> File(storageDir, "Movies/MediaDownloader_Videos")
-            DownloadMode.YOUTUBE_REDOWNLOAD -> File(storageDir, "Movies/MediaDownloader_Videos")
-            DownloadMode.WEBPAGE_COMPLETE -> File(storageDir, "Documents/MediaDownloader_WebPages")
-            DownloadMode.WEBPAGE_HTML_ONLY -> File(storageDir, "Documents/MediaDownloader_WebPages")
-            DownloadMode.BATCH -> storageDir
-            else -> storageDir
+    fun download(
+        context: Context,
+        url: String,
+        mode: DownloadMode,
+        processId: String,
+        onProgress: (Float, String) -> Unit
+    ) {
+        init(context)
+        val outDir = getOutputDir(mode)
+        val isTikTok = url.contains("tiktok.com", ignoreCase = true)
+
+        fun buildRequest(useAria2c: Boolean, fallbackM3u8: Boolean): YoutubeDLRequest {
+            val req = YoutubeDLRequest(url)
+            req.addOption("-o", "/%(title).80s.%(ext)s")
+            req.addOption("--no-mtime")
+            if (mode == DownloadMode.YOUTUBE_MP3) {
+                req.addOption("-x")
+                req.addOption("--audio-format", "mp3")
+            } else if (fallbackM3u8) {
+                req.addOption("-f", "b[protocol^=m3u8]/best")
+            }
+            if (useAria2c && !isTikTok) {
+                req.addOption("--downloader", "aria2c")
+                req.addOption("--downloader-args", "aria2c:-x8 -s8 -k1M --async-dns=true --async-dns-server=1.1.1.1,8.8.8.8")
+            }
+            return req
         }
 
-        outputDir.mkdirs()
-
-        val effectiveUrl = when {
-            url.contains("tiktok.com") -> {
-                aria2c.skip = true
-                ytDl.extractInfo(url)
+        try {
+            YoutubeDL.getInstance().execute(buildRequest(useAria2c = !isTikTok, fallbackM3u8 = false), processId) { progress, _, line ->
+                onProgress((progress / 100f).coerceIn(0f, 1f), line)
             }
-            else -> {
-                aria2c.skip = false
-                applyAria2cArgs(url, aria2c)
-                url
+        } catch (e: Exception) {
+            val msg = e.message.orEmpty()
+            AppLogger.log("Primary download failed: ")
+            if (msg.contains("410") || msg.contains("Gone", ignoreCase = true)) {
+                YoutubeDL.getInstance().execute(buildRequest(useAria2c = false, fallbackM3u8 = true), processId) { progress, _, line ->
+                    onProgress((progress / 100f).coerceIn(0f, 1f), line)
+                }
+            } else if (!isTikTok) {
+                YoutubeDL.getInstance().execute(buildRequest(useAria2c = false, fallbackM3u8 = false), processId) { progress, _, line ->
+                    onProgress((progress / 100f).coerceIn(0f, 1f), line)
+                }
+            } else {
+                throw e
             }
         }
-
-        ytDl.download(
-            effectiveUrl,
-            outputDir.absolutePath,
-            { task.progressCallback(it) },
-            { task.cancelCallback(it.id) }
-        )
     }
 
-    private fun applyAria2cArgs(url: String, aria2c: Aria2c) {
-        aria2c.addArgs(
-            "-x8",
-            "-s8",
-            "-k1M",
-            "--async-dns=true",
-            "--async-dns-server=1.1.1.1,8.8.8.8"
-        )
+    fun cancel(processId: String) {
+        try {
+            YoutubeDL.getInstance().destroyProcessById(processId)
+        } catch (_: Exception) {
+        }
     }
 
-    fun cancelById(taskId: String) {
-        ytDl.cancel(taskId)
-        aria2c.cancel(taskId)
-    }
-
-    fun updateYoutubeDL() {
-        ytDl.updateYoutubeDL()
+    fun updateYoutubeDL(context: Context) {
+        init(context)
+        YoutubeDL.getInstance().updateYoutubeDL(context.applicationContext)
     }
 }
