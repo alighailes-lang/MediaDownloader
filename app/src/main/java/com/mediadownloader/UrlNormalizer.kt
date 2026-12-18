@@ -34,8 +34,10 @@ object UrlNormalizer {
     }
 
     fun normalizeScheme(url: String): String {
-        return url.replaceFirst(Regex("""(?i)^https?://""")) {
-            it.value.lowercase(Locale.US)
+        return when {
+            url.startsWith("https://", ignoreCase = true) -> "https://" + url.substring(8)
+            url.startsWith("http://", ignoreCase = true) -> "http://" + url.substring(7)
+            else -> url
         }
     }
 
@@ -89,3 +91,4 @@ object UrlNormalizer {
         }
     }
 }
+

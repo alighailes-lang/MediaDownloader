@@ -1,26 +1,46 @@
-package com.mediadownloader
+﻿package com.mediadownloader
 
 import java.io.File
-import java.nio.charset.StandardCharsets
-import java.time.format.DateTimeFormatter
-import java.time.LocalDateTime
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
-class AppLogger(private val filesDir: java.io.File) {
-    private val logFile: File = File(filesDir, "errors.log")
+object AppLogger {
+    private var logFile: File? = null
+    private val memoryLogs = mutableListOf<String>()
+    private val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
 
+    fun init(filesDir: File) {
+        logFile = File(filesDir, "errors.log")
+    }
+
+    @Synchronized
     fun log(message: String) {
-        val timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"))
-        val line = "$timestamp | $message\n"
-        logFile.appendText(line)
+        val entry = "[] "
+        memoryLogs.add(entry)
+        try {
+            logFile?.appendText("\n")
+        } catch (_: Exception) {
+        }
     }
 
+    @Synchronized
     fun getLastErrors(limit: Int = 5): List<String> {
-        if (!logFile.exists()) return emptyList()
-        val lines = logFile.readLines()
-        return lines.takeLast(limit)
+        val fileLines = try {
+            logFile?.takeIf { it.exists() }?.readLines().orEmpty()
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val source = if (fileLines.isNotEmpty()) fileLines else memoryLogs
+        return source.takeLast(limit).reversed()
     }
 
+    @Synchronized
     fun clear() {
-        logFile.delete()
+        memoryLogs.clear()
+        try {
+            logFile?.writeText("")
+        } catch (_: Exception) {
+        }
     }
 }

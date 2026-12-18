@@ -12,6 +12,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import com.yausername.youtubedl_android.YoutubeDL
 import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -177,7 +178,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                     statusText = "Updating yt-dlp..."
                     try {
                         withContext(Dispatchers.IO) {
-                            DownloadEngine.updateYoutubeDL()
+                            YoutubeDL.getInstance().updateYoutubeDL(context)
                         }
                         statusText = "yt-dlp updated"
                     } catch (e: Exception) {
@@ -209,3 +210,4 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
         }
     }
 }
+
