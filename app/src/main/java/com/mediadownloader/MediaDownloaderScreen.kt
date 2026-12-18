@@ -12,8 +12,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import com.yausername.youtubedl_android.YoutubeDL
 import kotlinx.coroutines.withContext
+import java.util.UUID
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -27,6 +27,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
     var isRunning by remember { mutableStateOf(false) }
     var progress by remember { mutableFloatStateOf(0f) }
     var statusText by remember { mutableStateOf("Ready") }
+    var currentProcessId by remember { mutableStateOf<String?>(null) }
     var errors by remember { mutableStateOf(emptyList<String>()) }
 
     LaunchedEffect(initialUrl) {
@@ -40,6 +41,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .statusBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -75,6 +77,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                 onClick = {
                     urlText = ""
                     statusText = "Ready"
+                    progress = 0f
                 },
                 modifier = Modifier.weight(1f)
             ) {
@@ -107,24 +110,51 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                         statusText = "Please enter a URL first"
                         return@Button
                     }
+                    val processId = UUID.randomUUID().toString()
+                    currentProcessId = processId
                     isRunning = true
                     progress = 0f
                     statusText = "Starting..."
+
                     scope.launch {
                         try {
                             withContext(Dispatchers.IO) {
                                 val extracted = UrlNormalizer.extractUrls(raw).firstOrNull() ?: raw
                                 val normalized = UrlNormalizer.normalize(extracted)
+
                                 if (selectedPlatform == "WebPage") {
+                                    withContext(Dispatchers.Main) {
+                                        statusText = "Saving webpage..."
+                                    }
                                     WebPageArchiver.saveComplete(normalized)
                                     withContext(Dispatchers.Main) {
-                                        statusText = "WebPage saved to Documents/MediaDownloader_WebPages"
                                         progress = 1f
+                                        statusText = "Saved to Documents/MediaDownloader_WebPages"
                                     }
                                 } else {
+                                    val mode = when (selectedPlatform) {
+                                        "TikTok" -> DownloadMode.TIKTOK_BEST
+                                        "YouTube" -> DownloadMode.YOUTUBE_BEST
+                                        else -> when (UrlNormalizer.detectPlatform(normalized)) {
+                                            Platform.TIKTOK -> DownloadMode.TIKTOK_BEST
+                                            Platform.FACEBOOK -> DownloadMode.FACEBOOK_BEST
+                                            else -> DownloadMode.YOUTUBE_BEST
+                                        }
+                                    }
+                                    DownloadEngine.download(
+                                        context = context,
+                                        url = normalized,
+                                        mode = mode,
+                                        processId = processId
+                                    ) { p, line ->
+                                        scope.launch(Dispatchers.Main) {
+                                            progress = p
+                                            statusText = line.take(80)
+                                        }
+                                    }
                                     withContext(Dispatchers.Main) {
-                                        statusText = "Prepared: "
                                         progress = 1f
+                                        statusText = "Download completed!"
                                     }
                                 }
                             }
@@ -132,9 +162,10 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                             val msg = e.message ?: "Unknown error"
                             AppLogger.log(msg)
                             errors = AppLogger.getLastErrors(5)
-                            statusText = "Error: "
+                            statusText = "Error: $msg"
                         } finally {
                             isRunning = false
+                            currentProcessId = null
                         }
                     }
                 },
@@ -146,6 +177,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
 
             OutlinedButton(
                 onClick = {
+                    currentProcessId?.let { DownloadEngine.cancel(it) }
                     isRunning = false
                     statusText = "Cancelled"
                 },
@@ -162,7 +194,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                 modifier = Modifier.fillMaxWidth()
             )
             Text(
-                text = "% - ",
+                text = "${(progress * 100).toInt()}% - $statusText",
                 style = MaterialTheme.typography.bodyMedium
             )
         } else {
@@ -178,14 +210,14 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                     statusText = "Updating yt-dlp..."
                     try {
                         withContext(Dispatchers.IO) {
-                            YoutubeDL.getInstance().updateYoutubeDL(context)
+                            DownloadEngine.updateYoutubeDL(context)
                         }
                         statusText = "yt-dlp updated"
                     } catch (e: Exception) {
                         val msg = e.message ?: "Update failed"
                         AppLogger.log(msg)
                         errors = AppLogger.getLastErrors(5)
-                        statusText = "Update error: "
+                        statusText = "Update error: $msg"
                     }
                 }
             },
@@ -202,7 +234,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
             )
             errors.forEach { err ->
                 Text(
-                    text = "• ",
+                    text = "• $err",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error
                 )
@@ -210,4 +242,3 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
         }
     }
 }
-
