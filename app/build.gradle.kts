@@ -1,4 +1,4 @@
-plugins {
+﻿plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -12,7 +12,7 @@ android {
         applicationId = "com.mediadownloader"
         minSdk = 24
         targetSdk = 35
-         'versionCode = ' + ([int]        versionCode = 1.Groups[1].Value + 1) 
+        versionCode = 2
         versionName = "1.0"
 
         ndk {
