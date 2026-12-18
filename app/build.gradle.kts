@@ -12,7 +12,7 @@ android {
         applicationId = "com.mediadownloader"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
+         'versionCode = ' + ([int]        versionCode = 1.Groups[1].Value + 1) 
         versionName = "1.0"
 
         ndk {
