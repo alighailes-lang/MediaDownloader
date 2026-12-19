@@ -16,10 +16,10 @@ object AppLogger {
 
     @Synchronized
     fun log(message: String) {
-        val entry = "[] "
+        val entry = "[${fmt.format(Date())}] $message"
         memoryLogs.add(entry)
         try {
-            logFile?.appendText("\n")
+            logFile?.appendText("$entry\n")
         } catch (_: Exception) {
         }
     }
@@ -27,7 +27,7 @@ object AppLogger {
     @Synchronized
     fun getLastErrors(limit: Int = 5): List<String> {
         val fileLines = try {
-            logFile?.takeIf { it.exists() }?.readLines().orEmpty()
+            logFile?.takeIf { it.exists() }?.readLines()?.filter { it.isNotBlank() }.orEmpty()
         } catch (_: Exception) {
             emptyList()
         }
