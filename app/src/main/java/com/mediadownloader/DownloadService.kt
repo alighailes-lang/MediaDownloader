@@ -163,6 +163,7 @@ class DownloadService : Service() {
         activeProcessId = processId
         activeJob = serviceScope.launch {
             var failed = 0
+            var warningCount = 0
             try {
                 urls.forEachIndexed { index, rawUrl ->
                     if (!isActive || activeProcessId != processId) return@launch
@@ -295,8 +296,16 @@ class DownloadService : Service() {
                                     } else {
                                         null
                                     }
+                                    if (result.warnings.isNotEmpty()) {
+                                        warningCount++
+                                        val latestErrors = withContext(Dispatchers.IO) {
+                                            AppLogger.getLastErrors(5)
+                                        }
+                                        DownloadState.update { it.copy(errors = latestErrors) }
+                                    }
                                     val doneText = when {
                                         result.outputs.isEmpty() && result.skipped > 0 -> "Skipped duplicate"
+                                        result.warnings.isNotEmpty() -> result.warnings.joinToString("; ")
                                         request.mode == DownloadMode.THUMBNAIL -> "Thumbnail saved!"
                                         else -> "Download completed!"
                                     }
@@ -348,10 +357,10 @@ class DownloadService : Service() {
                         when {
                             failed == 0 -> state.copy(
                                 progress = 1f,
-                                statusText = if (total > 1) {
-                                    "All $total downloads completed!"
-                                } else {
-                                    state.statusText
+                                statusText = when {
+                                    total <= 1 -> state.statusText
+                                    warningCount > 0 -> "All $total downloads finished with $warningCount warning(s)"
+                                    else -> "All $total downloads completed!"
                                 }
                             )
                             total > 1 -> state.copy(

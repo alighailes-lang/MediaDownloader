@@ -28,6 +28,7 @@ object DownloadEngine {
 
     private val goneRegex = Regex("""\b410\b""")
     private val imageExtensions = setOf("jpg", "jpeg", "png", "webp")
+    private const val DOWNLOAD_PROGRESS_CEILING = 0.9f
 
     @Synchronized
     fun init(context: Context) {
@@ -46,10 +47,11 @@ object DownloadEngine {
     }
 
     private fun getRelativeFolder(mode: DownloadMode): String {
-        return when (mode) {
-            DownloadMode.TIKTOK_BEST, DownloadMode.TIKTOK_SPLIT -> "${Environment.DIRECTORY_MOVIES}/MediaDownloader_TikTok"
-            DownloadMode.YOUTUBE_MP3, DownloadMode.YOUTUBE_M4A -> "${Environment.DIRECTORY_MUSIC}/MediaDownloader_Music"
-            DownloadMode.FACEBOOK_BEST -> "${Environment.DIRECTORY_MOVIES}/MediaDownloader_Social"
+        return when {
+            isAudioMode(mode) -> "${Environment.DIRECTORY_MUSIC}/MediaDownloader_Music"
+            mode == DownloadMode.TIKTOK_BEST || mode == DownloadMode.TIKTOK_SPLIT ->
+                "${Environment.DIRECTORY_MOVIES}/MediaDownloader_TikTok"
+            mode == DownloadMode.FACEBOOK_BEST -> "${Environment.DIRECTORY_MOVIES}/MediaDownloader_Social"
             else -> "${Environment.DIRECTORY_MOVIES}/MediaDownloader_Videos"
         }
     }
@@ -194,7 +196,7 @@ object DownloadEngine {
         duplicatePolicy: DuplicatePolicy,
         displayName: String = file.name
     ): DownloadedOutput? {
-        val isAudio = mode == DownloadMode.YOUTUBE_MP3 || mode == DownloadMode.YOUTUBE_M4A
+        val isAudio = isAudioMode(mode)
         val relativePath = getRelativeFolder(mode)
         val mimeType = when (file.extension.lowercase()) {
             "mp3" -> "audio/mpeg"
@@ -259,10 +261,32 @@ object DownloadEngine {
         return when (mode) {
             DownloadMode.TIKTOK_BEST,
             DownloadMode.TIKTOK_SPLIT,
+            DownloadMode.VIDEO_SPLIT,
             DownloadMode.YOUTUBE_BEST,
             DownloadMode.FACEBOOK_BEST -> true
             else -> false
         }
+    }
+
+    private fun isSplitMode(mode: DownloadMode): Boolean {
+        return mode == DownloadMode.TIKTOK_SPLIT || mode == DownloadMode.VIDEO_SPLIT
+    }
+
+    private fun isAudioMode(mode: DownloadMode): Boolean {
+        return mode == DownloadMode.YOUTUBE_MP3 || mode == DownloadMode.YOUTUBE_M4A ||
+            mode == DownloadMode.AUDIO_MP3 || mode == DownloadMode.AUDIO_M4A
+    }
+
+    private fun audioFormat(mode: DownloadMode): String? {
+        return when (mode) {
+            DownloadMode.YOUTUBE_MP3, DownloadMode.AUDIO_MP3 -> "mp3"
+            DownloadMode.YOUTUBE_M4A, DownloadMode.AUDIO_M4A -> "m4a"
+            else -> null
+        }
+    }
+
+    private fun downloadProgress(percent: Float): Float {
+        return (percent / 100f).coerceIn(0f, 1f) * DOWNLOAD_PROGRESS_CEILING
     }
 
     private fun qualityFormat(mode: DownloadMode, quality: String): String? {
@@ -462,12 +486,10 @@ object DownloadEngine {
                 req.addOption("--convert-thumbnails", "jpg")
                 req.addOption("--skip-download")
             } else {
-                if (mode == DownloadMode.YOUTUBE_MP3) {
+                val format = audioFormat(mode)
+                if (format != null) {
                     req.addOption("-x")
-                    req.addOption("--audio-format", "mp3")
-                } else if (mode == DownloadMode.YOUTUBE_M4A) {
-                    req.addOption("-x")
-                    req.addOption("--audio-format", "m4a")
+                    req.addOption("--audio-format", format)
                 }
                 if (fallbackM3u8) {
                     req.addOption("-f", "b[protocol^=m3u8]/best")
@@ -485,7 +507,7 @@ object DownloadEngine {
 
         try {
             YoutubeDL.getInstance().execute(buildRequest(useAria2c = !isTikTok, fallbackM3u8 = false), processId) { progress, _, line ->
-                onProgress((progress / 100f).coerceIn(0f, 1f), line)
+                onProgress(downloadProgress(progress), line)
             }
         } catch (e: YoutubeDL.CanceledException) {
             throw e
@@ -494,11 +516,11 @@ object DownloadEngine {
             AppLogger.log("Primary download failed: $msg")
             if (goneRegex.containsMatchIn(msg)) {
                 YoutubeDL.getInstance().execute(buildRequest(useAria2c = false, fallbackM3u8 = true), processId) { progress, _, line ->
-                    onProgress((progress / 100f).coerceIn(0f, 1f), line)
+                    onProgress(downloadProgress(progress), line)
                 }
             } else if (!isTikTok) {
                 YoutubeDL.getInstance().execute(buildRequest(useAria2c = false, fallbackM3u8 = false), processId) { progress, _, line ->
-                    onProgress((progress / 100f).coerceIn(0f, 1f), line)
+                    onProgress(downloadProgress(progress), line)
                 }
             } else {
                 throw e
@@ -511,6 +533,7 @@ object DownloadEngine {
         }
         val title = downloaded.firstOrNull()?.nameWithoutExtension?.ifBlank { url } ?: url
         val outputs = mutableListOf<DownloadedOutput>()
+        val warnings = mutableListOf<String>()
         var skipped = 0
         when {
             mode == DownloadMode.THUMBNAIL -> {
@@ -530,31 +553,55 @@ object DownloadEngine {
                     if (outputs.isEmpty() && skipped > 0) "Skipped duplicate thumbnail" else "Thumbnail saved"
                 )
             }
-            mode == DownloadMode.TIKTOK_SPLIT -> {
+            isSplitMode(mode) -> {
                 val splitter = VideoSplitter()
                 var totalParts = 0
-                downloaded.forEach { file ->
+                val fileCount = downloaded.size.coerceAtLeast(1)
+                val postStart = DOWNLOAD_PROGRESS_CEILING
+                val postSpan = 1f - postStart
+                downloaded.forEachIndexed { fileIndex, file ->
+                    val fileBase = postStart + postSpan * fileIndex / fileCount
+                    val fileSpan = postSpan / fileCount
                     val source = if (trimStartSeconds != null || trimEndSeconds != null) {
-                        onProgress(0.99f, "Trimming video...")
+                        onProgress(fileBase, "Trimming video...")
                         processVideo(context, file, trimStartSeconds, trimEndSeconds, compress = false)
                     } else {
                         file
                     }
-                    val parts = splitter.splitVideo(context, source, compress) { message ->
-                        onProgress(0.99f, message)
+                    val result = splitter.splitVideo(context, source, compress) { fraction, message ->
+                        onProgress(
+                            (fileBase + fileSpan * fraction.coerceIn(0f, 1f)).coerceIn(0f, 1f),
+                            message
+                        )
                     }
-                    if (parts.isEmpty()) {
-                        throw IllegalStateException("Video splitting produced no output")
+                    if (result.outputs.isEmpty()) {
+                        val reason = result.summary()
+                        AppLogger.log("$url: $reason")
+                        throw IllegalStateException(reason)
                     }
-                    parts.forEach { uri -> outputs.add(describeSavedUri(context, uri)) }
-                    totalParts += parts.size
+                    result.outputs.forEach { uri -> outputs.add(describeSavedUri(context, uri)) }
+                    totalParts += result.outputs.size
+                    if (result.hasFailures) {
+                        val warning = if (fileCount > 1) {
+                            "${file.name}: ${result.summary()}"
+                        } else {
+                            result.summary()
+                        }
+                        warnings.add(warning)
+                        AppLogger.log("$url: $warning")
+                    }
                 }
-                onProgress(1f, "Split video into $totalParts part(s)")
+                val doneMessage = if (warnings.isNotEmpty()) {
+                    warnings.joinToString("; ")
+                } else {
+                    "Split video into $totalParts part(s)"
+                }
+                onProgress(1f, doneMessage)
             }
             else -> {
                 downloaded.forEach { file ->
                     val source = if (videoMode && (trimStartSeconds != null || trimEndSeconds != null || compress)) {
-                        onProgress(0.99f, if (trimStartSeconds != null || trimEndSeconds != null) "Trimming video..." else "Compressing video...")
+                        onProgress(DOWNLOAD_PROGRESS_CEILING, if (trimStartSeconds != null || trimEndSeconds != null) "Trimming video..." else "Compressing video...")
                         processVideo(context, file, trimStartSeconds, trimEndSeconds, compress)
                     } else {
                         file
@@ -575,7 +622,7 @@ object DownloadEngine {
             }
         }
         tempDir.deleteRecursively()
-        return DownloadResult(title, outputs, skipped)
+        return DownloadResult(title, outputs, skipped, warnings.toList())
     }
 
     fun preview(context: Context, url: String, processId: String): PreviewInfo {

@@ -10,6 +10,23 @@ import android.provider.MediaStore
 import java.io.File
 
 class VideoSplitter {
+    data class SplitResult(
+        val outputs: List<Uri>,
+        val totalSegments: Int,
+        val failedSegments: List<Int>
+    ) {
+        val hasFailures: Boolean get() = failedSegments.isNotEmpty()
+
+        fun summary(): String {
+            return if (hasFailures) {
+                val failedLabel = failedSegments.joinToString(", ") { "#$it" }
+                "Split partial: saved ${outputs.size}/$totalSegments part(s); failed segment(s): $failedLabel"
+            } else {
+                "Split video into ${outputs.size} part(s)"
+            }
+        }
+    }
+
     companion object {
         private const val FIRST_PART_SECONDS = 90L
         private const val NEXT_PART_SECONDS = 70L
@@ -37,16 +54,21 @@ class VideoSplitter {
         }
     }
 
-    fun splitVideo(context: Context, inputFile: File, compress: Boolean = false, onProgress: (String) -> Unit = {}): List<Uri> {
+    fun splitVideo(
+        context: Context,
+        inputFile: File,
+        compress: Boolean = false,
+        onProgress: (Float, String) -> Unit = { _, _ -> }
+    ): SplitResult {
         DownloadEngine.init(context)
         val duration = probeDurationSeconds(inputFile)
         val workDir = File(context.cacheDir, "split_${System.currentTimeMillis()}").apply { mkdirs() }
 
         try {
             if (duration <= FIRST_PART_SECONDS) {
-                onProgress("Video is ${duration}s - saving directly")
+                onProgress(0f, "Video is ${duration}s - saving directly")
                 val source = if (compress) {
-                    onProgress("Compressing video...")
+                    onProgress(0.25f, "Compressing video...")
                     val compressed = File(workDir, "${inputFile.nameWithoutExtension}.mp4")
                     if (!runFfmpeg(context, inputFile, compressed, 0L, duration.takeIf { it > 0 }, true)) {
                         throw IllegalStateException("FFmpeg compression failed")
@@ -57,33 +79,70 @@ class VideoSplitter {
                 }
                 val uri = savePart(context, source, source.name)
                 inputFile.delete()
-                return listOf(uri)
+                onProgress(1f, if (compress) "Video compressed and saved" else "Video saved")
+                return SplitResult(listOf(uri), 1, emptyList())
             }
 
             val segments = buildSegments(duration)
             val baseName = inputFile.nameWithoutExtension
             val outputs = mutableListOf<Uri>()
-            var allOk = true
+            val failedSegments = mutableListOf<Int>()
+            val total = segments.size
 
             segments.forEachIndexed { index, (segStart, segEnd) ->
-                val partName = "${baseName}_part_${index + 1}.mp4"
+                val partNumber = index + 1
+                val partName = "${baseName}_part_${partNumber}.mp4"
                 val partFile = File(workDir, partName)
-                onProgress("Splitting part ${index + 1}/${segments.size} (${segStart}s -> ${segEnd}s)...")
-                val ok = runFfmpeg(context, inputFile, partFile, segStart, segEnd - segStart, compress)
-                if (ok && partFile.exists()) {
-                    outputs.add(savePart(context, partFile, partName))
+                onProgress(
+                    index.toFloat() / total,
+                    "Splitting part $partNumber/$total (${segStart}s -> ${segEnd}s)..."
+                )
+                var failureReason: String? = null
+                val partOk = try {
+                    val rendered = runFfmpeg(
+                        context,
+                        inputFile,
+                        partFile,
+                        segStart,
+                        segEnd - segStart,
+                        compress
+                    )
+                    if (rendered && partFile.exists()) {
+                        outputs.add(savePart(context, partFile, partName))
+                        true
+                    } else {
+                        failureReason = "FFmpeg produced no output"
+                        false
+                    }
+                } catch (e: Exception) {
+                    failureReason = e.message ?: "unknown error"
+                    false
+                }
+                if (partOk) {
+                    onProgress(partNumber.toFloat() / total, "Saved part $partNumber/$total")
                 } else {
-                    allOk = false
+                    failedSegments.add(partNumber)
+                    AppLogger.log("Split part $partNumber/$total failed: ${failureReason ?: "unknown error"}")
+                    onProgress(partNumber.toFloat() / total, "Failed part $partNumber/$total")
                 }
             }
 
-            if (allOk && outputs.size == segments.size) {
+            if (failedSegments.isEmpty() && outputs.size == total) {
                 inputFile.delete()
             }
-            return outputs
+            return SplitResult(outputs, total, failedSegments)
         } finally {
             workDir.deleteRecursively()
         }
+    }
+
+    fun splitVideo(
+        context: Context,
+        inputFile: File,
+        compress: Boolean,
+        onProgress: (String) -> Unit
+    ): SplitResult = splitVideo(context, inputFile, compress) { _, message ->
+        onProgress(message)
     }
 
     private fun buildSegments(duration: Long): List<Pair<Long, Long>> {

@@ -207,16 +207,22 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
             "TikTok" -> listOf(
                 "Best Video" to DownloadMode.TIKTOK_BEST,
                 "Split Video (90s+)" to DownloadMode.TIKTOK_SPLIT,
+                "Audio MP3" to DownloadMode.AUDIO_MP3,
+                "Audio M4A" to DownloadMode.AUDIO_M4A,
                 "Thumbnail" to DownloadMode.THUMBNAIL
             )
             "YouTube" -> listOf(
                 "Best Video" to DownloadMode.YOUTUBE_BEST,
-                "Audio MP3" to DownloadMode.YOUTUBE_MP3,
-                "Audio M4A" to DownloadMode.YOUTUBE_M4A,
+                "Split Video (90s+)" to DownloadMode.VIDEO_SPLIT,
+                "Audio MP3" to DownloadMode.AUDIO_MP3,
+                "Audio M4A" to DownloadMode.AUDIO_M4A,
                 "Thumbnail" to DownloadMode.THUMBNAIL
             )
             "Facebook" -> listOf(
                 "Best Video" to DownloadMode.FACEBOOK_BEST,
+                "Split Video (90s+)" to DownloadMode.VIDEO_SPLIT,
+                "Audio MP3" to DownloadMode.AUDIO_MP3,
+                "Audio M4A" to DownloadMode.AUDIO_M4A,
                 "Thumbnail" to DownloadMode.THUMBNAIL
             )
             "WebPage" -> listOf(
@@ -225,6 +231,9 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
             )
             else -> listOf(
                 "Best Video" to DownloadMode.YOUTUBE_BEST,
+                "Split Video (90s+)" to DownloadMode.VIDEO_SPLIT,
+                "Audio MP3" to DownloadMode.AUDIO_MP3,
+                "Audio M4A" to DownloadMode.AUDIO_M4A,
                 "Thumbnail" to DownloadMode.THUMBNAIL
             )
         }
@@ -238,6 +247,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
 
     val isVideoMode = selectedMode == DownloadMode.TIKTOK_BEST ||
         selectedMode == DownloadMode.TIKTOK_SPLIT ||
+        selectedMode == DownloadMode.VIDEO_SPLIT ||
         selectedMode == DownloadMode.YOUTUBE_BEST ||
         selectedMode == DownloadMode.FACEBOOK_BEST
 

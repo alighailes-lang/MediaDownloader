@@ -22,15 +22,19 @@ data class DownloadedOutput(
 data class DownloadResult(
     val title: String,
     val outputs: List<DownloadedOutput>,
-    val skipped: Int
+    val skipped: Int,
+    val warnings: List<String> = emptyList()
 )
 
 enum class DownloadMode {
     TIKTOK_BEST,
     TIKTOK_SPLIT,
+    VIDEO_SPLIT,
     YOUTUBE_BEST,
     YOUTUBE_MP3,
     YOUTUBE_M4A,
+    AUDIO_MP3,
+    AUDIO_M4A,
     FACEBOOK_BEST,
     THUMBNAIL,
     WEBPAGE_COMPLETE,
