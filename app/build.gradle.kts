@@ -12,7 +12,7 @@ android {
         applicationId = "com.mediadownloader"
         minSdk = 24
         targetSdk = 35
-        versionCode = 4
+        versionCode = 5
         versionName = "1.0"
 
         ndk {
@@ -68,5 +68,6 @@ dependencies {
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.17.4")
     implementation("io.github.junkfood02.youtubedl-android:aria2c:0.17.4")
 }
+
 
 

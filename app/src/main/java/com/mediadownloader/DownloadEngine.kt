@@ -1,7 +1,10 @@
 ﻿package com.mediadownloader
 
+import android.content.ContentValues
 import android.content.Context
+import android.os.Build
 import android.os.Environment
+import android.provider.MediaStore
 import com.yausername.aria2c.Aria2c
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
@@ -23,20 +26,61 @@ object DownloadEngine {
         }
     }
 
-    fun getOutputDir(context: Context, mode: DownloadMode): File {
-        val baseMovies = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
-        val baseMusic = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
-        val preferred = when (mode) {
-            DownloadMode.TIKTOK_BEST, DownloadMode.TIKTOK_SPLIT -> File(baseMovies, "MediaDownloader_TikTok")
-            DownloadMode.YOUTUBE_MP3, DownloadMode.YOUTUBE_M4A -> File(baseMusic, "MediaDownloader_Music")
-            DownloadMode.FACEBOOK_BEST -> File(baseMovies, "MediaDownloader_Social")
-            else -> File(baseMovies, "MediaDownloader_Videos")
+    private fun getTempDir(context: Context, processId: String): File {
+        val dir = File(context.cacheDir, "dl_$processId")
+        if (dir.exists()) dir.deleteRecursively()
+        dir.mkdirs()
+        return dir
+    }
+
+    private fun getRelativeFolder(mode: DownloadMode): String {
+        return when (mode) {
+            DownloadMode.TIKTOK_BEST, DownloadMode.TIKTOK_SPLIT -> "${Environment.DIRECTORY_MOVIES}/MediaDownloader_TikTok"
+            DownloadMode.YOUTUBE_MP3, DownloadMode.YOUTUBE_M4A -> "${Environment.DIRECTORY_MUSIC}/MediaDownloader_Music"
+            DownloadMode.FACEBOOK_BEST -> "${Environment.DIRECTORY_MOVIES}/MediaDownloader_Social"
+            else -> "${Environment.DIRECTORY_MOVIES}/MediaDownloader_Videos"
         }
-        return if (preferred.exists() || preferred.mkdirs()) {
-            preferred
+    }
+
+    private fun saveToGallery(context: Context, file: File, mode: DownloadMode) {
+        val isAudio = mode == DownloadMode.YOUTUBE_MP3 || mode == DownloadMode.YOUTUBE_M4A
+        val relativePath = getRelativeFolder(mode)
+        val mimeType = when (file.extension.lowercase()) {
+            "mp3" -> "audio/mpeg"
+            "m4a" -> "audio/mp4"
+            "webm" -> if (isAudio) "audio/webm" else "video/webm"
+            else -> "video/mp4"
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val collection = if (isAudio) {
+                MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            } else {
+                MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            }
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val uri = context.contentResolver.insert(collection, values)
+                ?: throw IllegalStateException("Failed to create MediaStore entry")
+            context.contentResolver.openOutputStream(uri)?.use { out ->
+                file.inputStream().use { input -> input.copyTo(out) }
+            }
+            values.clear()
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+            context.contentResolver.update(uri, values, null, null)
         } else {
-            val fallback = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
-            fallback.apply { if (!exists()) mkdirs() }
+            val base = Environment.getExternalStoragePublicDirectory(
+                if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
+            )
+            val targetDir = File(base, relativePath.substringAfter('/'))
+            if (!targetDir.exists()) targetDir.mkdirs()
+            val target = File(targetDir, file.name)
+            file.copyTo(target, overwrite = true)
+            StorageHelper.scanFile(context, target)
         }
     }
 
@@ -48,13 +92,13 @@ object DownloadEngine {
         onProgress: (Float, String) -> Unit
     ) {
         init(context)
-        val outDir = getOutputDir(context, mode)
+        val tempDir = getTempDir(context, processId)
         val isTikTok = url.contains("tiktok.com", ignoreCase = true)
 
         fun buildRequest(useAria2c: Boolean, fallbackM3u8: Boolean): YoutubeDLRequest {
             val req = YoutubeDLRequest(url)
-            req.addOption("-P", outDir.absolutePath)
-            req.addOption("-o", "%(title).80s.%(ext)s")
+            req.addOption("-P", tempDir.absolutePath)
+            req.addOption("-o", "%(title).60s.%(ext)s")
             req.addOption("--no-mtime")
             req.addOption("--restrict-filenames")
             if (mode == DownloadMode.YOUTUBE_MP3) {
@@ -71,23 +115,35 @@ object DownloadEngine {
         }
 
         try {
-            YoutubeDL.getInstance().execute(buildRequest(useAria2c = !isTikTok, fallbackM3u8 = false), processId) { progress, _, line ->
-                onProgress((progress / 100f).coerceIn(0f, 1f), line)
-            }
-        } catch (e: Exception) {
-            val msg = e.message.orEmpty()
-            AppLogger.log("Primary download failed: $msg")
-            if (msg.contains("410") || msg.contains("Gone", ignoreCase = true)) {
-                YoutubeDL.getInstance().execute(buildRequest(useAria2c = false, fallbackM3u8 = true), processId) { progress, _, line ->
+            try {
+                YoutubeDL.getInstance().execute(buildRequest(useAria2c = !isTikTok, fallbackM3u8 = false), processId) { progress, _, line ->
                     onProgress((progress / 100f).coerceIn(0f, 1f), line)
                 }
-            } else if (!isTikTok) {
-                YoutubeDL.getInstance().execute(buildRequest(useAria2c = false, fallbackM3u8 = false), processId) { progress, _, line ->
-                    onProgress((progress / 100f).coerceIn(0f, 1f), line)
+            } catch (e: Exception) {
+                val msg = e.message.orEmpty()
+                AppLogger.log("Primary download failed: $msg")
+                if (msg.contains("410") || msg.contains("Gone", ignoreCase = true)) {
+                    YoutubeDL.getInstance().execute(buildRequest(useAria2c = false, fallbackM3u8 = true), processId) { progress, _, line ->
+                        onProgress((progress / 100f).coerceIn(0f, 1f), line)
+                    }
+                } else if (!isTikTok) {
+                    YoutubeDL.getInstance().execute(buildRequest(useAria2c = false, fallbackM3u8 = false), processId) { progress, _, line ->
+                        onProgress((progress / 100f).coerceIn(0f, 1f), line)
+                    }
+                } else {
+                    throw e
                 }
-            } else {
-                throw e
             }
+
+            val downloaded = tempDir.listFiles()?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".tmp") }.orEmpty()
+            if (downloaded.isEmpty()) {
+                throw IllegalStateException("No output file was created")
+            }
+            downloaded.forEach { file ->
+                saveToGallery(context, file, mode)
+            }
+        } finally {
+            tempDir.deleteRecursively()
         }
     }
 
