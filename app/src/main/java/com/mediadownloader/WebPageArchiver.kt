@@ -1,5 +1,6 @@
 ﻿package com.mediadownloader
 
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
@@ -18,6 +19,7 @@ import okhttp3.Request
 import okhttp3.Response
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.IOException
 import java.text.SimpleDateFormat
@@ -25,6 +27,8 @@ import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 data class WebPageArchiveResult(
     val pageUri: Uri,
@@ -112,6 +116,16 @@ object WebPageArchiver {
         val url: String,
         val fileName: String,
         val document: Document
+    )
+
+    private data class ArchiveExportFile(
+        val entryName: String,
+        val uri: Uri
+    )
+
+    private data class ArchiveExport(
+        val folderName: String,
+        val files: List<ArchiveExportFile>
     )
 
     private fun sanitize(name: String): String {
@@ -217,6 +231,7 @@ object WebPageArchiver {
         url: String,
         depth: Int = 1,
         maxPages: Int = 30,
+        excludePaths: List<String> = emptyList(),
         onProgress: (String) -> Unit = {}
     ): WebPageArchiveResult {
         val startUrl = normalizePageUrl(url)
@@ -225,6 +240,9 @@ object WebPageArchiver {
             ?: throw IllegalArgumentException("Invalid webpage URL: $url")
         val depthLimit = depth.coerceIn(1, 3)
         val pageLimit = maxPages.coerceIn(1, 50)
+        val normalizedExcludes = excludePaths
+            .map { it.trim().lowercase(Locale.US) }
+            .filter { it.isNotEmpty() }
         val staging = createStagingDir(context)
         val assetsDir = File(staging, "assets").apply { mkdirs() }
         val tracker = AssetDownloadTracker()
@@ -274,7 +292,7 @@ object WebPageArchiver {
                         val absUrl = resolveHttpUrl(target.url, anchor.attr("href"))
                             ?: return@forEach
                         val pageUrl = normalizePageUrl(absUrl) ?: return@forEach
-                        if (isAllowedCrawlPage(pageUrl, startHost) && seen.add(pageUrl)) {
+                        if (isAllowedCrawlPage(pageUrl, startHost, normalizedExcludes) && seen.add(pageUrl)) {
                             queue.addLast(CrawlTarget(pageUrl, target.depth + 1))
                         }
                     }
@@ -465,9 +483,15 @@ object WebPageArchiver {
         return parsed.newBuilder().fragment(null).build().toString()
     }
 
-    private fun isAllowedCrawlPage(url: String, startHost: String): Boolean {
+    private fun isAllowedCrawlPage(
+        url: String,
+        startHost: String,
+        excludePaths: List<String>
+    ): Boolean {
         val parsed = url.toHttpUrlOrNull() ?: return false
         if (!parsed.host.equals(startHost, ignoreCase = true)) return false
+        val path = parsed.encodedPath.lowercase(Locale.US)
+        if (excludePaths.any { path.contains(it) }) return false
         val lastSegment = parsed.pathSegments.lastOrNull().orEmpty()
         val dot = lastSegment.lastIndexOf('.')
         if (dot <= 0 || dot == lastSegment.lastIndex) return true
@@ -626,6 +650,158 @@ object WebPageArchiver {
             throw e
         }
         return uri
+    }
+
+    fun exportZip(context: Context, pageUri: Uri): Uri {
+        val export = resolveArchiveExport(context, pageUri)
+        val tempZip = File(context.cacheDir, "export_${System.currentTimeMillis()}.zip")
+        try {
+            ZipOutputStream(BufferedOutputStream(tempZip.outputStream())).use { zip ->
+                export.files.forEach { item ->
+                    zip.putNextEntry(ZipEntry(item.entryName))
+                    val input = context.contentResolver.openInputStream(item.uri)
+                        ?: throw IllegalStateException("Unable to read ${item.entryName}")
+                    input.use { it.copyTo(zip) }
+                    zip.closeEntry()
+                }
+            }
+            return publishZip(context, tempZip, "${export.folderName}.zip")
+        } finally {
+            tempZip.delete()
+        }
+    }
+
+    private fun resolveArchiveExport(context: Context, pageUri: Uri): ArchiveExport {
+        return when (pageUri.scheme?.lowercase(Locale.US)) {
+            "file" -> resolveFileArchiveExport(pageUri)
+            "content" -> resolveContentArchiveExport(context, pageUri)
+            else -> throw IllegalArgumentException("Unsupported archive URI")
+        }
+    }
+
+    private fun resolveFileArchiveExport(pageUri: Uri): ArchiveExport {
+        val pageFile = pageUri.path?.let { File(it) }
+            ?: throw IllegalArgumentException("Invalid archive path")
+        val folder = if (pageFile.isDirectory) pageFile else pageFile.parentFile
+            ?: throw IllegalArgumentException("Invalid archive folder")
+        val archiveRoot = folder.parentFile
+            ?: throw SecurityException("Archive folder is outside MediaDownloader_WebPages")
+        if (!archiveRoot.name.equals("MediaDownloader_WebPages", ignoreCase = true)) {
+            throw SecurityException("Archive folder is outside MediaDownloader_WebPages")
+        }
+        val files = folder.walkTopDown()
+            .filter { it.isFile }
+            .map { file ->
+                ArchiveExportFile(
+                    entryName = file.relativeTo(archiveRoot).path.replace('\\', '/'),
+                    uri = Uri.fromFile(file)
+                )
+            }
+            .toList()
+        if (files.isEmpty()) throw IllegalStateException("Archive folder is empty")
+        return ArchiveExport(folder.name, files)
+    }
+
+    private fun resolveContentArchiveExport(context: Context, pageUri: Uri): ArchiveExport {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            throw IllegalStateException("Content archive URIs require Android 10+")
+        }
+        val resolver = context.contentResolver
+        var relativePath: String? = null
+        resolver.query(
+            pageUri,
+            arrayOf(MediaStore.MediaColumns.RELATIVE_PATH),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                relativePath = cursor.getString(0)
+            }
+        }
+        val basePath = relativePath
+            ?.replace('\\', '/')
+            ?.trimEnd('/')
+            ?: throw SecurityException("Archive location is unavailable")
+        val rootPrefix = "Documents/MediaDownloader_WebPages/"
+        if (!basePath.startsWith(rootPrefix) || basePath.length <= rootPrefix.length) {
+            throw SecurityException("Archive folder is outside MediaDownloader_WebPages")
+        }
+        val folderName = basePath.substringAfterLast('/')
+        val collection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val selection = "${MediaStore.MediaColumns.RELATIVE_PATH} = ? OR " +
+            "${MediaStore.MediaColumns.RELATIVE_PATH} = ? OR " +
+            "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+        val args = arrayOf(basePath, "$basePath/", "$basePath/%")
+        val files = mutableListOf<ArchiveExportFile>()
+        resolver.query(
+            collection,
+            arrayOf(
+                MediaStore.MediaColumns._ID,
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.RELATIVE_PATH
+            ),
+            selection,
+            args,
+            null
+        )?.use { cursor ->
+            while (cursor.moveToNext()) {
+                val id = cursor.getLong(0)
+                val displayName = cursor.getString(1).orEmpty()
+                val path = cursor.getString(2).orEmpty().replace('\\', '/')
+                if (displayName.isBlank()) continue
+                val fullPath = "${path.trimEnd('/')}/$displayName"
+                if (!fullPath.startsWith(rootPrefix)) continue
+                val entryName = fullPath.removePrefix(rootPrefix)
+                if (!entryName.startsWith("$folderName/")) continue
+                files.add(
+                    ArchiveExportFile(
+                        entryName = entryName,
+                        uri = ContentUris.withAppendedId(collection, id)
+                    )
+                )
+            }
+        }
+        if (files.isEmpty()) throw IllegalStateException("Archive folder is empty")
+        return ArchiveExport(folderName, files.sortedBy { it.entryName })
+    }
+
+    private fun publishZip(context: Context, zipFile: File, displayName: String): Uri {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                put(MediaStore.MediaColumns.MIME_TYPE, "application/zip")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "Documents/MediaDownloader_WebPages")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val collection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val uri = context.contentResolver.insert(collection, values)
+                ?: throw IllegalStateException("Failed to create ZIP export entry")
+            try {
+                val out = context.contentResolver.openOutputStream(uri)
+                    ?: throw IllegalStateException("Failed to open ZIP export output stream")
+                out.use { output ->
+                    zipFile.inputStream().use { input -> input.copyTo(output) }
+                }
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                context.contentResolver.update(uri, values, null, null)
+            } catch (e: Exception) {
+                context.contentResolver.delete(uri, null, null)
+                throw e
+            }
+            return uri
+        } else {
+            val docsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+            val targetDir = File(docsDir, "MediaDownloader_WebPages").apply { mkdirs() }
+            var target = File(targetDir, displayName)
+            if (target.exists()) {
+                target = File(targetDir, "${displayName.removeSuffix(".zip")}_${getTimestamp()}.zip")
+            }
+            zipFile.copyTo(target, overwrite = true)
+            StorageHelper.scanFile(context, target)
+            return Uri.fromFile(target)
+        }
     }
 
     private fun copyDir(source: File, target: File) {

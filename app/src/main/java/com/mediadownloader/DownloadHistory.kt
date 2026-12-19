@@ -145,6 +145,7 @@ object DownloadHistory {
             "png" -> "image/png"
             "webp" -> "image/webp"
             "html", "htm" -> "text/html"
+            "zip" -> "application/zip"
             else -> "*/*"
         }
     }

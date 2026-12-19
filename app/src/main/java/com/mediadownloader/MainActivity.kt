@@ -70,12 +70,25 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun extractSharedText(intent: Intent?): String {
-        if (intent == null || intent.type?.startsWith("text/plain") != true) return ""
+        if (intent == null) return ""
+        if (intent.action == Intent.ACTION_VIEW) {
+            return extractDirectLink(intent)
+        }
+        if (intent.type?.startsWith("text/plain") != true) return ""
         return when (intent.action) {
             Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
             Intent.ACTION_SEND_MULTIPLE -> extractMultipleText(intent)
             else -> ""
         }
+    }
+
+    private fun extractDirectLink(intent: Intent): String {
+        val uri = intent.data ?: return ""
+        val scheme = uri.scheme?.lowercase() ?: return ""
+        if (scheme != "http" && scheme != "https") return ""
+        val host = uri.host?.lowercase() ?: return ""
+        if (!isSupportedLinkHost(host)) return ""
+        return uri.toString()
     }
 
     private fun extractMultipleText(intent: Intent): String {
@@ -104,5 +117,23 @@ class MainActivity : ComponentActivity() {
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .joinToString("\n")
+    }
+
+    companion object {
+        private val SUPPORTED_LINK_HOSTS = listOf(
+            "youtube.com",
+            "youtu.be",
+            "tiktok.com",
+            "vt.tiktok.com",
+            "vm.tiktok.com",
+            "facebook.com",
+            "fb.watch"
+        )
+
+        private fun isSupportedLinkHost(host: String): Boolean {
+            return SUPPORTED_LINK_HOSTS.any { supported ->
+                host == supported || host.endsWith(".$supported")
+            }
+        }
     }
 }

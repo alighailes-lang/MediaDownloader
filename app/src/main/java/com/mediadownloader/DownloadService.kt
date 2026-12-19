@@ -14,6 +14,7 @@ import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -22,10 +23,15 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 data class DownloadUiState(
     val isRunning: Boolean = false,
@@ -34,7 +40,8 @@ data class DownloadUiState(
     val activeIndex: Int = 0,
     val totalCount: Int = 0,
     val errors: List<String> = emptyList(),
-    val history: List<HistoryEntry> = emptyList()
+    val history: List<HistoryEntry> = emptyList(),
+    val queue: List<QueueItem> = emptyList()
 )
 
 data class DownloadRequest(
@@ -74,9 +81,12 @@ object DownloadState {
 class DownloadService : Service() {
     private var serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var activeJob: Job? = null
-    private var activeProcessId: String? = null
+    @Volatile
+    private var activeBatchId: String? = null
+    private val itemJobs = ConcurrentHashMap<String, Job>()
     private var lastNotifiedPercent = -1
     private var lastNotifiedAt = 0L
+    private val crawlProgressRegex = Regex("""^\[(\d+)/(\d+)]""")
 
     override fun onCreate() {
         super.onCreate()
@@ -88,6 +98,7 @@ class DownloadService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
+                startForegroundCompat(buildNotification(DownloadState.state.value))
                 val request = parseRequest(intent)
                 if (request == null || request.urls.isEmpty()) {
                     DownloadState.update { it.copy(isRunning = false) }
@@ -96,30 +107,51 @@ class DownloadService : Service() {
                     return START_NOT_STICKY
                 }
                 if (activeJob?.isActive == true) {
+                    updateNotification(force = true)
                     return START_NOT_STICKY
                 }
                 startDownload(request)
             }
-            ACTION_CANCEL -> cancelActive()
+            ACTION_CANCEL -> cancelAll()
+            ACTION_CANCEL_ITEM -> {
+                val itemId = intent.getStringExtra(EXTRA_ITEM_ID)
+                if (itemId != null) cancelItem(itemId)
+                if (activeJob?.isActive != true) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+            }
             else -> if (!DownloadState.state.value.isRunning) stopSelf()
         }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
-        val processId = activeProcessId
-        activeProcessId = null
+        val pendingIds = DownloadState.state.value.queue
+            .filter { !QueueItem.isTerminal(it.status) }
+            .map { it.id }
+        activeBatchId = null
         activeJob?.cancel()
         activeJob = null
-        if (processId != null) {
+        itemJobs.clear()
+        pendingIds.forEach { id ->
             try {
-                DownloadEngine.cancel(processId)
+                DownloadEngine.cancel(id)
             } catch (_: Exception) {
             }
         }
         if (DownloadState.state.value.isRunning) {
             DownloadState.update {
-                it.copy(isRunning = false, activeIndex = 0, totalCount = 0, statusText = "Cancelled")
+                it.copy(
+                    isRunning = false,
+                    activeIndex = 0,
+                    totalCount = 0,
+                    statusText = "Cancelled",
+                    queue = it.queue.map { item ->
+                        if (QueueItem.isTerminal(item.status)) item
+                        else item.copy(status = QueueItem.STATUS_CANCELLED, progress = 1f, error = "Cancelled")
+                    }
+                )
             }
         }
         serviceScope.cancel()
@@ -137,9 +169,93 @@ class DownloadService : Service() {
         }
     }
 
+    private fun overallProgress(queue: List<QueueItem>): Float {
+        if (queue.isEmpty()) return 0f
+        val sum = queue.sumOf { item ->
+            if (QueueItem.isTerminal(item.status)) 1.0
+            else item.progress.toDouble().coerceIn(0.0, 1.0)
+        }
+        return (sum / queue.size).toFloat().coerceIn(0f, 1f)
+    }
+
+    private fun updateQueueItem(id: String, transform: (QueueItem) -> QueueItem) {
+        DownloadState.update { state ->
+            val updated = state.queue.map { item -> if (item.id == id) transform(item) else item }
+            val finished = updated.count { QueueItem.isTerminal(it.status) }
+            state.copy(
+                queue = updated,
+                progress = overallProgress(updated),
+                activeIndex = if (updated.isEmpty()) 0 else finished.coerceAtLeast(1)
+            )
+        }
+    }
+
+    private fun finishQueueItem(id: String, status: String, error: String = "") {
+        updateQueueItem(id) { item ->
+            if (item.status == QueueItem.STATUS_CANCELLED && status != QueueItem.STATUS_CANCELLED) {
+                item
+            } else {
+                item.copy(status = status, progress = 1f, error = error)
+            }
+        }
+    }
+
+    private fun parseExcludePaths(raw: String): List<String> {
+        return raw.split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+    }
+
+    private fun finalizeBatch(batchId: String, total: Int, warnings: Int) {
+        if (activeBatchId != batchId) return
+        DownloadState.update { state ->
+            val failed = state.queue.count { it.status == QueueItem.STATUS_FAILED }
+            val cancelled = state.queue.count { it.status == QueueItem.STATUS_CANCELLED }
+            val allFinished = state.queue.all { QueueItem.isTerminal(it.status) }
+            val text = when {
+                !allFinished -> state.statusText
+                cancelled > 0 && cancelled == state.queue.size -> "Cancelled"
+                failed > 0 && total > 1 -> "Finished with $failed error(s)"
+                cancelled > 0 -> "Finished with $cancelled cancelled"
+                total <= 1 -> state.statusText
+                warnings > 0 -> "All $total downloads finished with $warnings warning(s)"
+                else -> "All $total downloads completed!"
+            }
+            state.copy(progress = 1f, statusText = text)
+        }
+        updateNotification(force = true)
+    }
+
     private fun startDownload(request: DownloadRequest) {
+        val settings = AppSettings.load(this)
+        if (settings.wifiOnly && !NetworkStatus.isWifiConnected(this)) {
+            DownloadState.update {
+                it.copy(
+                    isRunning = false,
+                    statusText = "Wi-Fi required. Connect to Wi-Fi or disable Wi-Fi only in Settings."
+                )
+            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
+        if (!StorageHelper.hasDownloadSpace()) {
+            DownloadState.update {
+                it.copy(
+                    isRunning = false,
+                    statusText = "Not enough free space (150 MB required)"
+                )
+            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
+
         val urls = request.urls
         val total = urls.size
+        val items = urls.map { url -> QueueItem(id = UUID.randomUUID().toString(), url = url) }
+        val batchId = UUID.randomUUID().toString()
+        activeBatchId = batchId
         val initialStatus = if (total > 1) "[1/$total] Starting..." else "Starting..."
         DownloadState.update {
             it.copy(
@@ -148,289 +264,59 @@ class DownloadService : Service() {
                 statusText = initialStatus,
                 activeIndex = 1,
                 totalCount = total,
-                errors = it.errors
+                errors = it.errors,
+                queue = items
             )
         }
         lastNotifiedPercent = -1
         lastNotifiedAt = 0L
         val initialNotification = buildNotification(DownloadState.state.value)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                initialNotification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, initialNotification)
-        }
+        startForegroundCompat(initialNotification)
 
-        val processId = UUID.randomUUID().toString()
-        activeProcessId = processId
+        val concurrency = settings.concurrentDownloads.coerceIn(1, 3)
+        val semaphore = Semaphore(concurrency)
+        val warningCount = AtomicInteger(0)
         activeJob = serviceScope.launch {
-            var failed = 0
-            var warningCount = 0
             try {
-                urls.forEachIndexed { index, rawUrl ->
-                    if (!isActive || activeProcessId != processId) return@launch
-                    val prefix = if (total > 1) "[${index + 1}/$total] " else ""
-                    DownloadState.update {
-                        it.copy(activeIndex = index + 1, statusText = "${prefix}Starting...")
-                    }
-                    updateNotification(force = true)
-                    try {
-                        withContext(Dispatchers.IO) {
-                            val normalized = UrlNormalizer.normalize(rawUrl)
-                            when (request.mode) {
-                                DownloadMode.WEBPAGE_COMPLETE -> {
-                                    DownloadState.update {
-                                        it.copy(statusText = "${prefix}Saving complete webpage...")
-                                    }
-                                    updateNotification(force = true)
-                                    val result = WebPageArchiver.saveComplete(this@DownloadService, normalized)
-                                    val latestErrors = if (result.failedAssets.isNotEmpty()) {
-                                        AppLogger.getLastErrors(5)
-                                    } else {
-                                        null
-                                    }
-                                    val historyEntry = HistoryEntry(
-                                        id = UUID.randomUUID().toString(),
-                                        url = normalized,
-                                        title = result.title.ifBlank { "page.html" },
-                                        platform = "WebPage",
-                                        timestamp = System.currentTimeMillis(),
-                                        sizeBytes = result.pageSizeBytes,
-                                        uri = result.pageUri.toString(),
-                                        status = DownloadHistory.STATUS_COMPLETED,
-                                        mode = request.mode.name
-                                    )
-                                    val updatedHistory = DownloadHistory.add(this@DownloadService, historyEntry)
-                                    DownloadState.update { state ->
-                                        state.copy(
-                                            progress = (index + 1f) / total,
-                                            statusText = "${prefix}Saved to Documents/MediaDownloader_WebPages (${result.summary()})",
-                                            errors = latestErrors ?: state.errors,
-                                            history = updatedHistory
-                                        )
-                                    }
-                                    updateNotification(force = true)
+                supervisorScope {
+                    val jobs = items.mapIndexed { index, item ->
+                        val job = launch(start = CoroutineStart.LAZY) {
+                            semaphore.withPermit {
+                                if (activeBatchId != batchId) return@withPermit
+                                val current = DownloadState.state.value.queue
+                                    .firstOrNull { it.id == item.id }
+                                if (current == null || current.status != QueueItem.STATUS_PENDING) {
+                                    return@withPermit
                                 }
-                                DownloadMode.WEBPAGE_HTML -> {
-                                    DownloadState.update {
-                                        it.copy(statusText = "${prefix}Saving HTML...")
-                                    }
-                                    updateNotification(force = true)
-                                    val pageUri = WebPageArchiver.saveHtmlOnly(this@DownloadService, normalized)
-                                    val historyEntry = HistoryEntry(
-                                        id = UUID.randomUUID().toString(),
-                                        url = normalized,
-                                        title = normalized,
-                                        platform = "WebPage",
-                                        timestamp = System.currentTimeMillis(),
-                                        sizeBytes = 0L,
-                                        uri = pageUri.toString(),
-                                        status = DownloadHistory.STATUS_COMPLETED,
-                                        mode = request.mode.name
-                                    )
-                                    val updatedHistory = DownloadHistory.add(this@DownloadService, historyEntry)
-                                    DownloadState.update {
-                                        it.copy(
-                                            progress = (index + 1f) / total,
-                                            statusText = "${prefix}HTML saved to Documents/MediaDownloader_WebPages",
-                                            history = updatedHistory
-                                        )
-                                    }
-                                    updateNotification(force = true)
-                                }
-                                DownloadMode.WEBPAGE_CRAWL -> {
-                                    DownloadState.update {
-                                        it.copy(statusText = "${prefix}Crawling website...")
-                                    }
-                                    updateNotification(force = true)
-                                    val result = WebPageArchiver.saveCrawl(
-                                        context = this@DownloadService,
-                                        url = normalized,
-                                        depth = request.crawlDepth,
-                                        maxPages = request.crawlMaxPages
-                                    ) { message ->
-                                        if (activeProcessId == processId) {
-                                            DownloadState.update {
-                                                it.copy(statusText = "$prefix$message")
-                                            }
-                                            updateNotification()
-                                        }
-                                    }
-                                    val latestErrors = if (result.failedAssets.isNotEmpty() ||
-                                        result.failedPages.isNotEmpty()
-                                    ) {
-                                        AppLogger.getLastErrors(5)
-                                    } else {
-                                        null
-                                    }
-                                    val historyEntry = HistoryEntry(
-                                        id = UUID.randomUUID().toString(),
-                                        url = normalized,
-                                        title = result.title.ifBlank { "WebPage Archive" },
-                                        platform = "WebPage",
-                                        timestamp = System.currentTimeMillis(),
-                                        sizeBytes = result.pageSizeBytes,
-                                        uri = result.pageUri.toString(),
-                                        status = DownloadHistory.STATUS_COMPLETED,
-                                        mode = request.mode.name
-                                    )
-                                    val updatedHistory = DownloadHistory.add(this@DownloadService, historyEntry)
-                                    DownloadState.update { state ->
-                                        state.copy(
-                                            progress = (index + 1f) / total,
-                                            statusText = "${prefix}Saved to Documents/MediaDownloader_WebPages (${result.summary()})",
-                                            errors = latestErrors ?: state.errors,
-                                            history = updatedHistory
-                                        )
-                                    }
-                                    updateNotification(force = true)
-                                }
-                                else -> {
-                                    val result = DownloadEngine.download(
-                                        context = this@DownloadService,
-                                        url = normalized,
-                                        mode = request.mode,
-                                        processId = processId,
-                                        quality = request.quality,
-                                        allowPlaylist = request.allowPlaylist,
-                                        trimStart = request.trimStart,
-                                        trimEnd = request.trimEnd,
-                                        compress = request.compress,
-                                        duplicatePolicy = request.duplicatePolicy
-                                    ) { p, line ->
-                                        if (activeProcessId == processId) {
-                                            DownloadState.update {
-                                                it.copy(
-                                                    progress = (index + p) / total,
-                                                    statusText = "$prefix${line.take(80)}"
-                                                )
-                                            }
-                                            updateNotification()
-                                        }
-                                    }
-                                    val platform = historyPlatform(normalized, request.mode)
-                                    val entries = if (result.outputs.isNotEmpty()) {
-                                        result.outputs.map { output ->
-                                            HistoryEntry(
-                                                id = UUID.randomUUID().toString(),
-                                                url = normalized,
-                                                title = output.displayName.ifBlank { result.title },
-                                                platform = platform,
-                                                timestamp = System.currentTimeMillis(),
-                                                sizeBytes = output.sizeBytes,
-                                                uri = output.uri.toString(),
-                                                status = DownloadHistory.STATUS_COMPLETED,
-                                                mode = request.mode.name
-                                            )
-                                        }
-                                    } else if (result.skipped > 0) {
-                                        listOf(
-                                            HistoryEntry(
-                                                id = UUID.randomUUID().toString(),
-                                                url = normalized,
-                                                title = result.title,
-                                                platform = platform,
-                                                timestamp = System.currentTimeMillis(),
-                                                sizeBytes = 0L,
-                                                uri = "",
-                                                status = DownloadHistory.STATUS_SKIPPED,
-                                                mode = request.mode.name
-                                            )
-                                        )
-                                    } else {
-                                        emptyList()
-                                    }
-                                    val updatedHistory = if (entries.isNotEmpty()) {
-                                        DownloadHistory.addAll(this@DownloadService, entries)
-                                    } else {
-                                        null
-                                    }
-                                    if (result.warnings.isNotEmpty()) {
-                                        warningCount++
-                                        val latestErrors = withContext(Dispatchers.IO) {
-                                            AppLogger.getLastErrors(5)
-                                        }
-                                        DownloadState.update { it.copy(errors = latestErrors) }
-                                    }
-                                    val doneText = when {
-                                        result.outputs.isEmpty() && result.skipped > 0 -> "Skipped duplicate"
-                                        result.warnings.isNotEmpty() -> result.warnings.joinToString("; ")
-                                        request.mode == DownloadMode.THUMBNAIL -> "Thumbnail saved!"
-                                        else -> "Download completed!"
-                                    }
-                                    DownloadState.update { state ->
-                                        state.copy(
-                                            progress = (index + 1f) / total,
-                                            statusText = "$prefix$doneText",
-                                            history = updatedHistory ?: state.history
-                                        )
-                                    }
-                                    updateNotification(force = true)
-                                }
+                                processItem(
+                                    batchId = batchId,
+                                    request = request,
+                                    settings = settings,
+                                    item = item,
+                                    index = index,
+                                    total = total,
+                                    warningCount = warningCount
+                                )
                             }
                         }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        if (!isActive || activeProcessId != processId) return@launch
-                        failed++
-                        val msg = e.message ?: "Unknown error"
-                        val latestErrors = withContext(Dispatchers.IO) {
-                            AppLogger.log("$rawUrl: $msg")
-                            val failedEntry = HistoryEntry(
-                                id = UUID.randomUUID().toString(),
-                                url = rawUrl,
-                                title = rawUrl,
-                                platform = historyPlatform(rawUrl, request.mode),
-                                timestamp = System.currentTimeMillis(),
-                                sizeBytes = 0L,
-                                uri = "",
-                                status = DownloadHistory.STATUS_FAILED,
-                                mode = request.mode.name
-                            )
-                            val updatedHistory = DownloadHistory.add(this@DownloadService, failedEntry)
-                            DownloadState.update { it.copy(history = updatedHistory) }
-                            AppLogger.getLastErrors(5)
-                        }
-                        DownloadState.update {
-                            it.copy(
-                                errors = latestErrors,
-                                statusText = "${prefix}Error: $msg"
-                            )
-                        }
-                        updateNotification(force = true)
+                        itemJobs[item.id] = job
+                        job.invokeOnCompletion { itemJobs.remove(item.id) }
+                        job
                     }
+                    jobs.forEach { it.start() }
+                    jobs.joinAll()
                 }
-                if (activeProcessId == processId) {
-                    DownloadState.update { state ->
-                        when {
-                            failed == 0 -> state.copy(
-                                progress = 1f,
-                                statusText = when {
-                                    total <= 1 -> state.statusText
-                                    warningCount > 0 -> "All $total downloads finished with $warningCount warning(s)"
-                                    else -> "All $total downloads completed!"
-                                }
-                            )
-                            total > 1 -> state.copy(
-                                progress = 1f,
-                                statusText = "Finished with $failed error(s)"
-                            )
-                            else -> state
-                        }
-                    }
-                    updateNotification(force = true)
+                if (activeBatchId == batchId) {
+                    finalizeBatch(batchId, total, warningCount.get())
                 }
             } finally {
-                if (activeProcessId == processId) {
+                if (activeBatchId == batchId) {
                     DownloadState.update {
                         it.copy(isRunning = false, activeIndex = 0, totalCount = 0)
                     }
                     activeJob = null
-                    activeProcessId = null
+                    activeBatchId = null
+                    itemJobs.clear()
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                 }
@@ -438,24 +324,353 @@ class DownloadService : Service() {
         }
     }
 
-    private fun cancelActive() {
-        val processId = activeProcessId
-        activeProcessId = null
+    private suspend fun processItem(
+        batchId: String,
+        request: DownloadRequest,
+        settings: AppSettings,
+        item: QueueItem,
+        index: Int,
+        total: Int,
+        warningCount: AtomicInteger
+    ) {
+        val prefix = if (total > 1) "[${index + 1}/$total] " else ""
+        val processId = item.id
+        updateQueueItem(item.id) { if (it.status == QueueItem.STATUS_PENDING) it.copy(status = QueueItem.STATUS_RUNNING, progress = 0.01f) else it }
+        if (activeBatchId != batchId) return
+        DownloadState.update { it.copy(statusText = "${prefix}Starting...") }
+        updateNotification(force = true)
+
+        try {
+            withContext(Dispatchers.IO) {
+                val normalized = UrlNormalizer.normalize(item.url)
+                when (request.mode) {
+                    DownloadMode.WEBPAGE_COMPLETE -> {
+                        if (activeBatchId == batchId) {
+                            DownloadState.update { it.copy(statusText = "${prefix}Saving complete webpage...") }
+                            updateNotification(force = true)
+                        }
+                        val result = WebPageArchiver.saveComplete(this@DownloadService, normalized)
+                        val latestErrors = if (result.failedAssets.isNotEmpty()) {
+                            AppLogger.getLastErrors(5)
+                        } else {
+                            null
+                        }
+                        val historyEntry = HistoryEntry(
+                            id = UUID.randomUUID().toString(),
+                            url = normalized,
+                            title = result.title.ifBlank { "page.html" },
+                            platform = "WebPage",
+                            timestamp = System.currentTimeMillis(),
+                            sizeBytes = result.pageSizeBytes,
+                            uri = result.pageUri.toString(),
+                            status = DownloadHistory.STATUS_COMPLETED,
+                            mode = request.mode.name
+                        )
+                        val updatedHistory = DownloadHistory.add(this@DownloadService, historyEntry)
+                        if (activeBatchId == batchId) {
+                            DownloadState.update { state ->
+                                state.copy(
+                                    statusText = "${prefix}Saved to Documents/MediaDownloader_WebPages (${result.summary()})",
+                                    errors = latestErrors ?: state.errors,
+                                    history = updatedHistory
+                                )
+                            }
+                            finishQueueItem(item.id, QueueItem.STATUS_COMPLETED)
+                            updateNotification(force = true)
+                        }
+                    }
+                    DownloadMode.WEBPAGE_HTML -> {
+                        if (activeBatchId == batchId) {
+                            DownloadState.update { it.copy(statusText = "${prefix}Saving HTML...") }
+                            updateNotification(force = true)
+                        }
+                        val pageUri = WebPageArchiver.saveHtmlOnly(this@DownloadService, normalized)
+                        val historyEntry = HistoryEntry(
+                            id = UUID.randomUUID().toString(),
+                            url = normalized,
+                            title = normalized,
+                            platform = "WebPage",
+                            timestamp = System.currentTimeMillis(),
+                            sizeBytes = 0L,
+                            uri = pageUri.toString(),
+                            status = DownloadHistory.STATUS_COMPLETED,
+                            mode = request.mode.name
+                        )
+                        val updatedHistory = DownloadHistory.add(this@DownloadService, historyEntry)
+                        if (activeBatchId == batchId) {
+                            DownloadState.update {
+                                it.copy(
+                                    statusText = "${prefix}HTML saved to Documents/MediaDownloader_WebPages",
+                                    history = updatedHistory
+                                )
+                            }
+                            finishQueueItem(item.id, QueueItem.STATUS_COMPLETED)
+                            updateNotification(force = true)
+                        }
+                    }
+                    DownloadMode.WEBPAGE_CRAWL -> {
+                        if (activeBatchId == batchId) {
+                            DownloadState.update { it.copy(statusText = "${prefix}Crawling website...") }
+                            updateNotification(force = true)
+                        }
+                        val result = WebPageArchiver.saveCrawl(
+                            context = this@DownloadService,
+                            url = normalized,
+                            depth = request.crawlDepth,
+                            maxPages = request.crawlMaxPages,
+                            excludePaths = parseExcludePaths(settings.crawlExcludePaths)
+                        ) { message ->
+                            if (activeBatchId == batchId &&
+                                DownloadState.state.value.queue.any {
+                                    it.id == item.id && it.status == QueueItem.STATUS_RUNNING
+                                }
+                            ) {
+                                val match = crawlProgressRegex.find(message)
+                                if (match != null) {
+                                    val current = match.groupValues[1].toFloatOrNull() ?: 0f
+                                    val max = match.groupValues[2].toFloatOrNull() ?: 1f
+                                    val fraction = if (max > 0f) {
+                                        (current / max).coerceIn(0f, 0.95f)
+                                    } else {
+                                        0.01f
+                                    }
+                                    updateQueueItem(item.id) { queueItem ->
+                                        if (queueItem.status == QueueItem.STATUS_RUNNING) {
+                                            queueItem.copy(progress = fraction)
+                                        } else {
+                                            queueItem
+                                        }
+                                    }
+                                }
+                                DownloadState.update { it.copy(statusText = "$prefix$message") }
+                                updateNotification()
+                            }
+                        }
+                        val latestErrors = if (result.failedAssets.isNotEmpty() ||
+                            result.failedPages.isNotEmpty()
+                        ) {
+                            AppLogger.getLastErrors(5)
+                        } else {
+                            null
+                        }
+                        val historyEntry = HistoryEntry(
+                            id = UUID.randomUUID().toString(),
+                            url = normalized,
+                            title = result.title.ifBlank { "WebPage Archive" },
+                            platform = "WebPage",
+                            timestamp = System.currentTimeMillis(),
+                            sizeBytes = result.pageSizeBytes,
+                            uri = result.pageUri.toString(),
+                            status = DownloadHistory.STATUS_COMPLETED,
+                            mode = request.mode.name
+                        )
+                        val updatedHistory = DownloadHistory.add(this@DownloadService, historyEntry)
+                        if (activeBatchId == batchId) {
+                            DownloadState.update { state ->
+                                state.copy(
+                                    statusText = "${prefix}Saved to Documents/MediaDownloader_WebPages (${result.summary()})",
+                                    errors = latestErrors ?: state.errors,
+                                    history = updatedHistory
+                                )
+                            }
+                            finishQueueItem(item.id, QueueItem.STATUS_COMPLETED)
+                            updateNotification(force = true)
+                        }
+                    }
+                    else -> {
+                        val result = DownloadEngine.download(
+                            context = this@DownloadService,
+                            url = normalized,
+                            mode = request.mode,
+                            processId = processId,
+                            quality = request.quality,
+                            allowPlaylist = request.allowPlaylist,
+                            trimStart = request.trimStart,
+                            trimEnd = request.trimEnd,
+                            compress = request.compress,
+                            duplicatePolicy = request.duplicatePolicy,
+                            downloadSubtitles = settings.downloadSubtitles,
+                            subtitleLangs = settings.subtitleLangs,
+                            embedAudioMetadata = settings.embedAudioMetadata
+                        ) { p, line ->
+                            if (activeBatchId == batchId) {
+                                updateQueueItem(item.id) { queueItem ->
+                                    if (queueItem.status == QueueItem.STATUS_RUNNING) {
+                                        queueItem.copy(progress = p.coerceIn(0f, 1f))
+                                    } else {
+                                        queueItem
+                                    }
+                                }
+                                DownloadState.update {
+                                    it.copy(statusText = "$prefix${line.take(80)}")
+                                }
+                                updateNotification()
+                            }
+                        }
+                        val platform = historyPlatform(normalized, request.mode)
+                        val entries = if (result.outputs.isNotEmpty()) {
+                            result.outputs.map { output ->
+                                HistoryEntry(
+                                    id = UUID.randomUUID().toString(),
+                                    url = normalized,
+                                    title = output.displayName.ifBlank { result.title },
+                                    platform = platform,
+                                    timestamp = System.currentTimeMillis(),
+                                    sizeBytes = output.sizeBytes,
+                                    uri = output.uri.toString(),
+                                    status = DownloadHistory.STATUS_COMPLETED,
+                                    mode = request.mode.name
+                                )
+                            }
+                        } else if (result.skipped > 0) {
+                            listOf(
+                                HistoryEntry(
+                                    id = UUID.randomUUID().toString(),
+                                    url = normalized,
+                                    title = result.title,
+                                    platform = platform,
+                                    timestamp = System.currentTimeMillis(),
+                                    sizeBytes = 0L,
+                                    uri = "",
+                                    status = DownloadHistory.STATUS_SKIPPED,
+                                    mode = request.mode.name
+                                )
+                            )
+                        } else {
+                            emptyList()
+                        }
+                        val updatedHistory = if (entries.isNotEmpty()) {
+                            DownloadHistory.addAll(this@DownloadService, entries)
+                        } else {
+                            null
+                        }
+                        if (result.warnings.isNotEmpty()) {
+                            warningCount.incrementAndGet()
+                            val latestErrors = withContext(Dispatchers.IO) {
+                                AppLogger.getLastErrors(5)
+                            }
+                            if (activeBatchId == batchId) {
+                                DownloadState.update { it.copy(errors = latestErrors) }
+                            }
+                        }
+                        val doneText = when {
+                            result.outputs.isEmpty() && result.skipped > 0 -> "Skipped duplicate"
+                            result.warnings.isNotEmpty() -> result.warnings.joinToString("; ")
+                            request.mode == DownloadMode.THUMBNAIL -> "Thumbnail saved!"
+                            else -> "Download completed!"
+                        }
+                        if (activeBatchId == batchId) {
+                            DownloadState.update { state ->
+                                state.copy(
+                                    statusText = "$prefix$doneText",
+                                    history = updatedHistory ?: state.history
+                                )
+                            }
+                            finishQueueItem(item.id, QueueItem.STATUS_COMPLETED)
+                            updateNotification(force = true)
+                        }
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            if (activeBatchId == batchId) {
+                finishQueueItem(item.id, QueueItem.STATUS_CANCELLED, "Cancelled")
+            }
+            throw e
+        } catch (e: Exception) {
+            if (activeBatchId != batchId) return
+            val cancelled = DownloadState.state.value.queue
+                .firstOrNull { it.id == item.id }
+                ?.status == QueueItem.STATUS_CANCELLED
+            if (cancelled) return
+            val msg = e.message ?: "Unknown error"
+            val latestErrors = withContext(Dispatchers.IO) {
+                AppLogger.log("${item.url}: $msg")
+                val failedEntry = HistoryEntry(
+                    id = UUID.randomUUID().toString(),
+                    url = item.url,
+                    title = item.url,
+                    platform = historyPlatform(item.url, request.mode),
+                    timestamp = System.currentTimeMillis(),
+                    sizeBytes = 0L,
+                    uri = "",
+                    status = DownloadHistory.STATUS_FAILED,
+                    mode = request.mode.name
+                )
+                val updatedHistory = DownloadHistory.add(this@DownloadService, failedEntry)
+                DownloadState.update { it.copy(history = updatedHistory) }
+                AppLogger.getLastErrors(5)
+            }
+            if (activeBatchId != batchId) return
+            DownloadState.update {
+                it.copy(
+                    errors = latestErrors,
+                    statusText = "${prefix}Error: $msg"
+                )
+            }
+            finishQueueItem(item.id, QueueItem.STATUS_FAILED, msg)
+            updateNotification(force = true)
+        }
+    }
+
+    private fun cancelItem(itemId: String) {
+        val target = DownloadState.state.value.queue.firstOrNull { it.id == itemId } ?: return
+        if (QueueItem.isTerminal(target.status)) return
+        itemJobs[itemId]?.cancel()
+        try {
+            DownloadEngine.cancel(itemId)
+        } catch (_: Exception) {
+        }
+        finishQueueItem(itemId, QueueItem.STATUS_CANCELLED, "Cancelled")
+        val allDone = DownloadState.state.value.queue.all { QueueItem.isTerminal(it.status) }
+        if (allDone) {
+            DownloadState.update { it.copy(statusText = "Cancelled") }
+        }
+        updateNotification(force = true)
+    }
+
+    private fun cancelAll() {
+        activeBatchId = null
+        val pendingIds = DownloadState.state.value.queue
+            .filter { !QueueItem.isTerminal(it.status) }
+            .map { it.id }
+        val jobs = itemJobs.values.toList()
+        itemJobs.clear()
         activeJob?.cancel()
         activeJob = null
-        if (processId != null) {
-            Thread {
-                try {
-                    DownloadEngine.cancel(processId)
-                } catch (_: Exception) {
-                }
-            }.start()
+        jobs.forEach { it.cancel() }
+        pendingIds.forEach { id ->
+            try {
+                DownloadEngine.cancel(id)
+            } catch (_: Exception) {
+            }
         }
-        DownloadState.update {
-            it.copy(isRunning = false, statusText = "Cancelled", activeIndex = 0, totalCount = 0)
+        DownloadState.update { state ->
+            state.copy(
+                isRunning = false,
+                statusText = "Cancelled",
+                activeIndex = 0,
+                totalCount = 0,
+                queue = state.queue.map { item ->
+                    if (QueueItem.isTerminal(item.status)) item
+                    else item.copy(status = QueueItem.STATUS_CANCELLED, progress = 1f, error = "Cancelled")
+                }
+            )
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    private fun startForegroundCompat(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
     }
 
     private fun createChannel() {
@@ -555,6 +770,7 @@ class DownloadService : Service() {
 
         private const val ACTION_START = "com.mediadownloader.action.START_DOWNLOAD"
         private const val ACTION_CANCEL = "com.mediadownloader.action.CANCEL_DOWNLOAD"
+        private const val ACTION_CANCEL_ITEM = "com.mediadownloader.action.CANCEL_ITEM"
         private const val EXTRA_URLS = "extra_urls"
         private const val EXTRA_MODE = "extra_mode"
         private const val EXTRA_QUALITY = "extra_quality"
@@ -565,6 +781,7 @@ class DownloadService : Service() {
         private const val EXTRA_DUPLICATE_POLICY = "extra_duplicate_policy"
         private const val EXTRA_CRAWL_DEPTH = "extra_crawl_depth"
         private const val EXTRA_CRAWL_MAX_PAGES = "extra_crawl_max_pages"
+        private const val EXTRA_ITEM_ID = "extra_item_id"
 
         fun start(context: Context, request: DownloadRequest) {
             val intent = Intent(context.applicationContext, DownloadService::class.java).apply {
@@ -596,6 +813,32 @@ class DownloadService : Service() {
             } catch (_: Exception) {
                 DownloadState.update {
                     it.copy(isRunning = false, statusText = "Cancelled", activeIndex = 0, totalCount = 0)
+                }
+            }
+        }
+
+        fun cancelItem(context: Context, itemId: String) {
+            val intent = Intent(context.applicationContext, DownloadService::class.java).apply {
+                action = ACTION_CANCEL_ITEM
+                putExtra(EXTRA_ITEM_ID, itemId)
+            }
+            try {
+                context.startService(intent)
+            } catch (_: Exception) {
+                DownloadState.update { state ->
+                    state.copy(
+                        queue = state.queue.map { item ->
+                            if (item.id == itemId && !QueueItem.isTerminal(item.status)) {
+                                item.copy(
+                                    status = QueueItem.STATUS_CANCELLED,
+                                    progress = 1f,
+                                    error = "Cancelled"
+                                )
+                            } else {
+                                item
+                            }
+                        }
+                    )
                 }
             }
         }

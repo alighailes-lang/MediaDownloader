@@ -28,6 +28,8 @@ object DownloadEngine {
 
     private val goneRegex = Regex("""\b410\b""")
     private val imageExtensions = setOf("jpg", "jpeg", "png", "webp")
+    private val subtitleExtensions = setOf("vtt", "srt", "ass", "ssa", "lrc")
+    private val audioExtensions = setOf("mp3", "m4a", "aac", "opus", "ogg", "wav", "flac")
     private const val DOWNLOAD_PROGRESS_CEILING = 0.9f
 
     @Synchronized
@@ -277,6 +279,17 @@ object DownloadEngine {
             mode == DownloadMode.AUDIO_MP3 || mode == DownloadMode.AUDIO_M4A
     }
 
+    private fun isDesiredOutput(mode: DownloadMode, file: File): Boolean {
+        val extension = file.extension.lowercase()
+        if (extension in subtitleExtensions) return false
+        return when {
+            mode == DownloadMode.THUMBNAIL -> true
+            isAudioMode(mode) -> extension in audioExtensions
+            isVideoMode(mode) || isSplitMode(mode) -> extension !in imageExtensions
+            else -> true
+        }
+    }
+
     private fun audioFormat(mode: DownloadMode): String? {
         return when (mode) {
             DownloadMode.YOUTUBE_MP3, DownloadMode.AUDIO_MP3 -> "mp3"
@@ -452,6 +465,9 @@ object DownloadEngine {
         trimEnd: String? = null,
         compress: Boolean = false,
         duplicatePolicy: DuplicatePolicy = DuplicatePolicy.RENAME,
+        downloadSubtitles: Boolean = false,
+        subtitleLangs: String = "ar,en",
+        embedAudioMetadata: Boolean = false,
         onProgress: (Float, String) -> Unit
     ): DownloadResult {
         init(context)
@@ -497,6 +513,16 @@ object DownloadEngine {
                     qualityFormat(mode, quality)?.let { req.addOption("-f", it) }
                 }
             }
+            if (downloadSubtitles && videoMode && mode != DownloadMode.THUMBNAIL) {
+                req.addOption("--write-subs")
+                req.addOption("--write-auto-subs")
+                req.addOption("--sub-langs", subtitleLangs.ifBlank { "ar,en" })
+                req.addOption("--embed-subs")
+            }
+            if (embedAudioMetadata && (mode == DownloadMode.AUDIO_MP3 || mode == DownloadMode.AUDIO_M4A)) {
+                req.addOption("--embed-thumbnail")
+                req.addOption("--add-metadata")
+            }
             if (useAria2c && !isTikTok && mode != DownloadMode.THUMBNAIL) {
                 req.addOption("--downloader", "aria2c")
                 req.addOption("--downloader-args", "aria2c:-x8 -s8 -k1M --async-dns=true --async-dns-server=1.1.1.1,8.8.8.8")
@@ -527,7 +553,10 @@ object DownloadEngine {
             }
         }
 
-        val downloaded = tempDir.listFiles()?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".tmp") }.orEmpty()
+        val downloaded = tempDir.listFiles()?.filter {
+            it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".tmp") &&
+                isDesiredOutput(mode, it)
+        }.orEmpty()
         if (downloaded.isEmpty()) {
             throw IllegalStateException("No output file was created")
         }

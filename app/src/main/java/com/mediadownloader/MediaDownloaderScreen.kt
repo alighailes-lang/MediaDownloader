@@ -12,6 +12,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import android.net.Uri
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -50,8 +51,10 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
     var previewLoading by remember { mutableStateOf(false) }
     var previewProcessId by remember { mutableStateOf<String?>(null) }
     var previewJob by remember { mutableStateOf<Job?>(null) }
-    var autoPreview by remember { mutableStateOf(false) }
+    var settings by remember { mutableStateOf(AppSettings()) }
+    var showSettings by remember { mutableStateOf(false) }
     var showHistory by remember { mutableStateOf(false) }
+    var zippingEntryId by remember { mutableStateOf<String?>(null) }
     var deleteTarget by remember { mutableStateOf<HistoryEntry?>(null) }
     val uiState by DownloadState.state.collectAsState()
     val isRunning = uiState.isRunning
@@ -59,6 +62,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
     val statusText = uiState.statusText
     val errors = uiState.errors
     val history = uiState.history
+    val queue = uiState.queue
 
     val refreshCookies: () -> Unit = {
         scope.launch {
@@ -160,6 +164,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
         }
         val savedHistory = withContext(Dispatchers.IO) { DownloadHistory.getAll(context) }
         DownloadState.setHistory(savedHistory)
+        settings = withContext(Dispatchers.IO) { AppSettings.load(context) }
         refreshCookies()
     }
 
@@ -175,8 +180,8 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
         }
     }
 
-    LaunchedEffect(urlText, autoPreview, isRunning) {
-        if (!autoPreview || isRunning) return@LaunchedEffect
+    LaunchedEffect(urlText, settings.autoPreview, isRunning) {
+        if (!settings.autoPreview || isRunning) return@LaunchedEffect
         val raw = urlText.trim()
         if (raw.isBlank()) return@LaunchedEffect
         val urls = UrlNormalizer.extractUrls(raw).ifEmpty { listOf(raw) }
@@ -313,11 +318,9 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
             ) {
                 Text(if (previewLoading) "Loading preview..." else "Preview")
             }
-            FilterChip(
-                selected = autoPreview,
-                onClick = { autoPreview = !autoPreview },
-                label = { Text("Auto Preview") }
-            )
+            OutlinedButton(onClick = { showSettings = true }) {
+                Text("Settings")
+            }
             OutlinedButton(onClick = { showCookiesDialog = true }) {
                 val suffix = when {
                     cookiesSize <= 0L -> ""
@@ -549,8 +552,12 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                         DownloadState.setStatus("Please enter a URL first")
                         return@Button
                     }
-                    if (!StorageHelper.hasEnoughSpace(context.cacheDir)) {
-                        DownloadState.setStatus("Not enough free space (500 MB required)")
+                    if (settings.wifiOnly && !NetworkStatus.isWifiConnected(context)) {
+                        DownloadState.setStatus("Wi-Fi required. Connect to Wi-Fi or disable Wi-Fi only in Settings.")
+                        return@Button
+                    }
+                    if (!StorageHelper.hasDownloadSpace()) {
+                        DownloadState.setStatus("Not enough free space (150 MB required)")
                         return@Button
                     }
                     val urls = UrlNormalizer.extractUrls(raw).ifEmpty { listOf(raw) }
@@ -601,6 +608,80 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                 text = statusText,
                 style = MaterialTheme.typography.bodyMedium
             )
+        }
+
+        if (queue.isNotEmpty()) {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val finishedCount = queue.count { QueueItem.isTerminal(it.status) }
+                    Text(
+                        text = "Download Queue ($finishedCount/${queue.size})",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    queue.forEach { item ->
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = item.url,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 1
+                                    )
+                                    val statusLabel = when (item.status) {
+                                        QueueItem.STATUS_PENDING -> "Pending"
+                                        QueueItem.STATUS_RUNNING -> "Running"
+                                        QueueItem.STATUS_COMPLETED -> "Completed"
+                                        QueueItem.STATUS_FAILED -> "Failed"
+                                        QueueItem.STATUS_CANCELLED -> "Cancelled"
+                                        else -> item.status
+                                    }
+                                    Text(
+                                        text = statusLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = when (item.status) {
+                                            QueueItem.STATUS_FAILED -> MaterialTheme.colorScheme.error
+                                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                    )
+                                }
+                                if (!QueueItem.isTerminal(item.status)) {
+                                    TextButton(
+                                        onClick = {
+                                            DownloadService.cancelItem(context, item.id)
+                                        }
+                                    ) {
+                                        Text("Cancel")
+                                    }
+                                }
+                            }
+                            if (item.status == QueueItem.STATUS_RUNNING) {
+                                LinearProgressIndicator(
+                                    progress = { item.progress.coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Text(
+                                    text = "${(item.progress.coerceIn(0f, 1f) * 100).toInt()}%",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (item.error.isNotBlank() && item.status == QueueItem.STATUS_FAILED) {
+                                Text(
+                                    text = item.error,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         OutlinedButton(
@@ -703,6 +784,52 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                                     }
                                     TextButton(onClick = { DownloadHistory.shareEntry(context, entry) }) {
                                         Text("Share")
+                                    }
+                                }
+                                if (entry.platform == "WebPage" &&
+                                    entry.uri.isNotBlank() &&
+                                    entry.status == DownloadHistory.STATUS_COMPLETED
+                                ) {
+                                    TextButton(
+                                        onClick = { OfflineViewerActivity.start(context, entry.uri) }
+                                    ) {
+                                        Text("View Offline")
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            if (zippingEntryId == null) {
+                                                zippingEntryId = entry.id
+                                                scope.launch {
+                                                    try {
+                                                        val zipUri = withContext(Dispatchers.IO) {
+                                                            WebPageArchiver.exportZip(
+                                                                context,
+                                                                Uri.parse(entry.uri)
+                                                            )
+                                                        }
+                                                        val zipTitle = "${entry.title.ifBlank { "archive" }}.zip"
+                                                        val shared = DownloadHistory.shareEntry(
+                                                            context,
+                                                            entry.copy(uri = zipUri.toString(), title = zipTitle)
+                                                        )
+                                                        if (!shared) {
+                                                            DownloadState.setStatus(
+                                                                "ZIP saved to Documents/MediaDownloader_WebPages"
+                                                            )
+                                                        }
+                                                    } catch (e: Exception) {
+                                                        DownloadState.setStatus(
+                                                            "ZIP export failed: ${e.message ?: "unknown error"}"
+                                                        )
+                                                    } finally {
+                                                        zippingEntryId = null
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        enabled = zippingEntryId == null
+                                    ) {
+                                        Text(if (zippingEntryId == entry.id) "Exporting..." else "Export ZIP")
                                     }
                                 }
                                 if (entry.status == DownloadHistory.STATUS_FAILED) {
@@ -893,6 +1020,19 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                 TextButton(onClick = { deleteTarget = null }) {
                     Text("Cancel")
                 }
+            }
+        )
+    }
+
+    if (showSettings) {
+        SettingsDialog(
+            initial = settings,
+            isRunning = isRunning,
+            onDismiss = { showSettings = false },
+            onSave = { updated ->
+                settings = updated
+                showSettings = false
+                AppSettings.save(context, updated)
             }
         )
     }

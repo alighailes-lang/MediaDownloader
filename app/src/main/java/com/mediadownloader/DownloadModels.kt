@@ -26,6 +26,28 @@ data class DownloadResult(
     val warnings: List<String> = emptyList()
 )
 
+data class QueueItem(
+    val id: String,
+    val url: String,
+    val status: String = STATUS_PENDING,
+    val progress: Float = 0f,
+    val error: String = ""
+) {
+    companion object {
+        const val STATUS_PENDING = "PENDING"
+        const val STATUS_RUNNING = "RUNNING"
+        const val STATUS_COMPLETED = "COMPLETED"
+        const val STATUS_FAILED = "FAILED"
+        const val STATUS_CANCELLED = "CANCELLED"
+
+        fun isTerminal(status: String): Boolean {
+            return status == STATUS_COMPLETED ||
+                status == STATUS_FAILED ||
+                status == STATUS_CANCELLED
+        }
+    }
+}
+
 enum class DownloadMode {
     TIKTOK_BEST,
     TIKTOK_SPLIT,
@@ -60,13 +82,26 @@ data class DownloadTask(
 
 object StorageHelper {
     private const val MIN_FREE_BYTES = 500L * 1024L * 1024L
+    private const val MIN_DOWNLOAD_BYTES = 150L * 1024L * 1024L
 
     fun hasEnoughSpace(dir: File = Environment.getExternalStorageDirectory()): Boolean {
+        return availableBytes(dir) >= MIN_FREE_BYTES
+    }
+
+    fun availableDownloadBytes(): Long {
+        return availableBytes(Environment.getExternalStorageDirectory())
+    }
+
+    fun hasDownloadSpace(): Boolean {
+        return availableDownloadBytes() >= MIN_DOWNLOAD_BYTES
+    }
+
+    private fun availableBytes(dir: File): Long {
         return try {
             val stat = StatFs(dir.absolutePath)
-            stat.availableBytes >= MIN_FREE_BYTES
+            stat.availableBytes
         } catch (_: Exception) {
-            false
+            0L
         }
     }
 
