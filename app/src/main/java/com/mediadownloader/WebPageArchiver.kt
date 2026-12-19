@@ -19,7 +19,9 @@ import java.util.concurrent.TimeUnit
 data class WebPageArchiveResult(
     val pageUri: Uri,
     val assetsDownloaded: Int,
-    val failedAssets: List<String>
+    val failedAssets: List<String>,
+    val title: String = "",
+    val pageSizeBytes: Long = 0L
 ) {
     fun summary(): String {
         val base = "$assetsDownloaded asset(s) saved"
@@ -144,9 +146,18 @@ object WebPageArchiver {
             }
 
             val relativeFolder = outputFolder(doc.title())
-            File(staging, "page.html").writeText(doc.outerHtml(), Charsets.UTF_8)
+            val pageFile = File(staging, "page.html")
+            pageFile.writeText(doc.outerHtml(), Charsets.UTF_8)
+            val pageTitle = doc.title().ifBlank { "page" }
+            val pageSize = pageFile.length()
             val pageUri = publish(context, staging, relativeFolder)
-            val result = WebPageArchiveResult(pageUri, tracker.downloaded, tracker.failures.toList())
+            val result = WebPageArchiveResult(
+                pageUri,
+                tracker.downloaded,
+                tracker.failures.toList(),
+                pageTitle,
+                pageSize
+            )
             if (result.failedAssets.isNotEmpty()) {
                 AppLogger.log("Webpage archive: ${result.summary()}")
             }

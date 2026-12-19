@@ -16,7 +16,7 @@ import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 
 class MainActivity : ComponentActivity() {
-    private val incomingUrl = mutableStateOf("")
+    private val incomingText = mutableStateOf("")
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -25,7 +25,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppLogger.init(filesDir)
-        incomingUrl.value = extractSharedText(intent)
+        incomingText.value = extractSharedText(intent)
 
         val perms = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -57,7 +57,7 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    MediaDownloaderScreen(initialUrl = incomingUrl.value)
+                    MediaDownloaderScreen(initialUrl = incomingText.value)
                 }
             }
         }
@@ -66,13 +66,43 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        incomingUrl.value = extractSharedText(intent)
+        incomingText.value = extractSharedText(intent)
     }
 
     private fun extractSharedText(intent: Intent?): String {
-        if (intent != null && intent.action == Intent.ACTION_SEND && intent.type?.startsWith("text/plain") == true) {
-            return intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
+        if (intent == null || intent.type?.startsWith("text/plain") != true) return ""
+        return when (intent.action) {
+            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
+            Intent.ACTION_SEND_MULTIPLE -> extractMultipleText(intent)
+            else -> ""
         }
-        return ""
+    }
+
+    private fun extractMultipleText(intent: Intent): String {
+        val items = mutableListOf<String>()
+        try {
+            intent.getStringArrayListExtra(Intent.EXTRA_TEXT)?.let { items.addAll(it) }
+        } catch (_: Exception) {
+        }
+        if (items.isEmpty()) {
+            try {
+                intent.getCharSequenceArrayListExtra(Intent.EXTRA_TEXT)?.forEach {
+                    items.add(it.toString())
+                }
+            } catch (_: Exception) {
+            }
+        }
+        if (items.isEmpty()) {
+            val extra = intent.extras?.get(Intent.EXTRA_TEXT)
+            if (extra is Array<*>) {
+                extra.forEach { value -> value?.toString()?.let { items.add(it) } }
+            } else if (extra is Iterable<*>) {
+                extra.forEach { value -> value?.toString()?.let { items.add(it) } }
+            }
+        }
+        return items
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n")
     }
 }

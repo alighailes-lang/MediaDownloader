@@ -2,9 +2,28 @@
 
 import android.content.Context
 import android.media.MediaScannerConnection
+import android.net.Uri
 import android.os.Environment
 import android.os.StatFs
 import java.io.File
+
+enum class DuplicatePolicy {
+    RENAME,
+    SKIP,
+    OVERWRITE
+}
+
+data class DownloadedOutput(
+    val uri: Uri,
+    val displayName: String,
+    val sizeBytes: Long
+)
+
+data class DownloadResult(
+    val title: String,
+    val outputs: List<DownloadedOutput>,
+    val skipped: Int
+)
 
 enum class DownloadMode {
     TIKTOK_BEST,

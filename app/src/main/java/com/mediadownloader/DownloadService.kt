@@ -33,7 +33,8 @@ data class DownloadUiState(
     val statusText: String = "Ready",
     val activeIndex: Int = 0,
     val totalCount: Int = 0,
-    val errors: List<String> = emptyList()
+    val errors: List<String> = emptyList(),
+    val history: List<HistoryEntry> = emptyList()
 )
 
 data class DownloadRequest(
@@ -43,7 +44,8 @@ data class DownloadRequest(
     val allowPlaylist: Boolean = false,
     val trimStart: String? = null,
     val trimEnd: String? = null,
-    val compress: Boolean = false
+    val compress: Boolean = false,
+    val duplicatePolicy: DuplicatePolicy = DuplicatePolicy.RENAME
 )
 
 object DownloadState {
@@ -60,6 +62,10 @@ object DownloadState {
 
     fun setErrors(errors: List<String>) {
         update { it.copy(errors = errors) }
+    }
+
+    fun setHistory(history: List<HistoryEntry>) {
+        update { it.copy(history = history) }
     }
 }
 
@@ -118,6 +124,14 @@ class DownloadService : Service() {
         super.onDestroy()
     }
 
+    private fun historyPlatform(url: String, mode: DownloadMode): String {
+        return if (mode == DownloadMode.WEBPAGE_COMPLETE || mode == DownloadMode.WEBPAGE_HTML) {
+            "WebPage"
+        } else {
+            DownloadHistory.platformLabel(url)
+        }
+    }
+
     private fun startDownload(request: DownloadRequest) {
         val urls = request.urls
         val total = urls.size
@@ -172,11 +186,24 @@ class DownloadService : Service() {
                                     } else {
                                         null
                                     }
+                                    val historyEntry = HistoryEntry(
+                                        id = UUID.randomUUID().toString(),
+                                        url = normalized,
+                                        title = result.title.ifBlank { "page.html" },
+                                        platform = "WebPage",
+                                        timestamp = System.currentTimeMillis(),
+                                        sizeBytes = result.pageSizeBytes,
+                                        uri = result.pageUri.toString(),
+                                        status = DownloadHistory.STATUS_COMPLETED,
+                                        mode = request.mode.name
+                                    )
+                                    val updatedHistory = DownloadHistory.add(this@DownloadService, historyEntry)
                                     DownloadState.update { state ->
                                         state.copy(
                                             progress = (index + 1f) / total,
                                             statusText = "${prefix}Saved to Documents/MediaDownloader_WebPages (${result.summary()})",
-                                            errors = latestErrors ?: state.errors
+                                            errors = latestErrors ?: state.errors,
+                                            history = updatedHistory
                                         )
                                     }
                                     updateNotification(force = true)
@@ -186,17 +213,30 @@ class DownloadService : Service() {
                                         it.copy(statusText = "${prefix}Saving HTML...")
                                     }
                                     updateNotification(force = true)
-                                    WebPageArchiver.saveHtmlOnly(this@DownloadService, normalized)
+                                    val pageUri = WebPageArchiver.saveHtmlOnly(this@DownloadService, normalized)
+                                    val historyEntry = HistoryEntry(
+                                        id = UUID.randomUUID().toString(),
+                                        url = normalized,
+                                        title = normalized,
+                                        platform = "WebPage",
+                                        timestamp = System.currentTimeMillis(),
+                                        sizeBytes = 0L,
+                                        uri = pageUri.toString(),
+                                        status = DownloadHistory.STATUS_COMPLETED,
+                                        mode = request.mode.name
+                                    )
+                                    val updatedHistory = DownloadHistory.add(this@DownloadService, historyEntry)
                                     DownloadState.update {
                                         it.copy(
                                             progress = (index + 1f) / total,
-                                            statusText = "${prefix}HTML saved to Documents/MediaDownloader_WebPages"
+                                            statusText = "${prefix}HTML saved to Documents/MediaDownloader_WebPages",
+                                            history = updatedHistory
                                         )
                                     }
                                     updateNotification(force = true)
                                 }
                                 else -> {
-                                    DownloadEngine.download(
+                                    val result = DownloadEngine.download(
                                         context = this@DownloadService,
                                         url = normalized,
                                         mode = request.mode,
@@ -205,7 +245,8 @@ class DownloadService : Service() {
                                         allowPlaylist = request.allowPlaylist,
                                         trimStart = request.trimStart,
                                         trimEnd = request.trimEnd,
-                                        compress = request.compress
+                                        compress = request.compress,
+                                        duplicatePolicy = request.duplicatePolicy
                                     ) { p, line ->
                                         if (activeProcessId == processId) {
                                             DownloadState.update {
@@ -217,15 +258,53 @@ class DownloadService : Service() {
                                             updateNotification()
                                         }
                                     }
-                                    val doneText = if (request.mode == DownloadMode.THUMBNAIL) {
-                                        "Thumbnail saved!"
+                                    val platform = historyPlatform(normalized, request.mode)
+                                    val entries = if (result.outputs.isNotEmpty()) {
+                                        result.outputs.map { output ->
+                                            HistoryEntry(
+                                                id = UUID.randomUUID().toString(),
+                                                url = normalized,
+                                                title = output.displayName.ifBlank { result.title },
+                                                platform = platform,
+                                                timestamp = System.currentTimeMillis(),
+                                                sizeBytes = output.sizeBytes,
+                                                uri = output.uri.toString(),
+                                                status = DownloadHistory.STATUS_COMPLETED,
+                                                mode = request.mode.name
+                                            )
+                                        }
+                                    } else if (result.skipped > 0) {
+                                        listOf(
+                                            HistoryEntry(
+                                                id = UUID.randomUUID().toString(),
+                                                url = normalized,
+                                                title = result.title,
+                                                platform = platform,
+                                                timestamp = System.currentTimeMillis(),
+                                                sizeBytes = 0L,
+                                                uri = "",
+                                                status = DownloadHistory.STATUS_SKIPPED,
+                                                mode = request.mode.name
+                                            )
+                                        )
                                     } else {
-                                        "Download completed!"
+                                        emptyList()
                                     }
-                                    DownloadState.update {
-                                        it.copy(
+                                    val updatedHistory = if (entries.isNotEmpty()) {
+                                        DownloadHistory.addAll(this@DownloadService, entries)
+                                    } else {
+                                        null
+                                    }
+                                    val doneText = when {
+                                        result.outputs.isEmpty() && result.skipped > 0 -> "Skipped duplicate"
+                                        request.mode == DownloadMode.THUMBNAIL -> "Thumbnail saved!"
+                                        else -> "Download completed!"
+                                    }
+                                    DownloadState.update { state ->
+                                        state.copy(
                                             progress = (index + 1f) / total,
-                                            statusText = "$prefix$doneText"
+                                            statusText = "$prefix$doneText",
+                                            history = updatedHistory ?: state.history
                                         )
                                     }
                                     updateNotification(force = true)
@@ -240,6 +319,19 @@ class DownloadService : Service() {
                         val msg = e.message ?: "Unknown error"
                         val latestErrors = withContext(Dispatchers.IO) {
                             AppLogger.log("$rawUrl: $msg")
+                            val failedEntry = HistoryEntry(
+                                id = UUID.randomUUID().toString(),
+                                url = rawUrl,
+                                title = rawUrl,
+                                platform = historyPlatform(rawUrl, request.mode),
+                                timestamp = System.currentTimeMillis(),
+                                sizeBytes = 0L,
+                                uri = "",
+                                status = DownloadHistory.STATUS_FAILED,
+                                mode = request.mode.name
+                            )
+                            val updatedHistory = DownloadHistory.add(this@DownloadService, failedEntry)
+                            DownloadState.update { it.copy(history = updatedHistory) }
                             AppLogger.getLastErrors(5)
                         }
                         DownloadState.update {
@@ -387,7 +479,10 @@ class DownloadService : Service() {
             allowPlaylist = intent.getBooleanExtra(EXTRA_ALLOW_PLAYLIST, false),
             trimStart = intent.getStringExtra(EXTRA_TRIM_START),
             trimEnd = intent.getStringExtra(EXTRA_TRIM_END),
-            compress = intent.getBooleanExtra(EXTRA_COMPRESS, false)
+            compress = intent.getBooleanExtra(EXTRA_COMPRESS, false),
+            duplicatePolicy = intent.getStringExtra(EXTRA_DUPLICATE_POLICY)
+                ?.let { name -> DuplicatePolicy.entries.firstOrNull { it.name == name } }
+                ?: DuplicatePolicy.RENAME
         )
     }
 
@@ -404,6 +499,7 @@ class DownloadService : Service() {
         private const val EXTRA_TRIM_START = "extra_trim_start"
         private const val EXTRA_TRIM_END = "extra_trim_end"
         private const val EXTRA_COMPRESS = "extra_compress"
+        private const val EXTRA_DUPLICATE_POLICY = "extra_duplicate_policy"
 
         fun start(context: Context, request: DownloadRequest) {
             val intent = Intent(context.applicationContext, DownloadService::class.java).apply {
@@ -415,6 +511,7 @@ class DownloadService : Service() {
                 putExtra(EXTRA_TRIM_START, request.trimStart)
                 putExtra(EXTRA_TRIM_END, request.trimEnd)
                 putExtra(EXTRA_COMPRESS, request.compress)
+                putExtra(EXTRA_DUPLICATE_POLICY, request.duplicatePolicy.name)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)

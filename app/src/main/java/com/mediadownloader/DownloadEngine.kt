@@ -1,7 +1,9 @@
 ﻿package com.mediadownloader
 
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
@@ -9,7 +11,16 @@ import com.yausername.aria2c.Aria2c
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import org.json.JSONObject
 import java.io.File
+
+data class PreviewInfo(
+    val title: String,
+    val durationSeconds: Long?,
+    val uploader: String,
+    val site: String,
+    val heights: List<Int>
+)
 
 object DownloadEngine {
     @Volatile
@@ -43,7 +54,146 @@ object DownloadEngine {
         }
     }
 
-    private fun saveToGallery(context: Context, file: File, mode: DownloadMode) {
+    private fun resolvePreQTarget(
+        dir: File,
+        displayName: String,
+        duplicatePolicy: DuplicatePolicy
+    ): File? {
+        val original = File(dir, displayName)
+        if (!original.exists()) return original
+        return when (duplicatePolicy) {
+            DuplicatePolicy.SKIP -> null
+            DuplicatePolicy.OVERWRITE -> original
+            DuplicatePolicy.RENAME -> {
+                val dot = displayName.lastIndexOf('.')
+                val base = if (dot > 0) displayName.substring(0, dot) else displayName
+                val ext = if (dot > 0) displayName.substring(dot + 1) else "mp4"
+                StorageHelper.nextSequentialFile(dir, base, ext.ifBlank { "mp4" })
+            }
+        }
+    }
+
+    private fun findMediaUri(
+        context: Context,
+        collection: Uri,
+        displayName: String,
+        relativePath: String
+    ): Uri? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        return try {
+            val projection = arrayOf(MediaStore.MediaColumns._ID)
+            val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND " +
+                "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+            val args = arrayOf(displayName, "${relativePath.trimEnd('/')}%")
+            context.contentResolver.query(collection, projection, selection, args, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    ContentUris.withAppendedId(collection, cursor.getLong(0))
+                } else {
+                    null
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun resolveQDisplayName(
+        context: Context,
+        collection: Uri,
+        relativePath: String,
+        originalName: String,
+        duplicatePolicy: DuplicatePolicy
+    ): String? {
+        val existing = findMediaUri(context, collection, originalName, relativePath)
+        if (existing == null) return originalName
+        return when (duplicatePolicy) {
+            DuplicatePolicy.SKIP -> null
+            DuplicatePolicy.OVERWRITE -> {
+                try {
+                    context.contentResolver.delete(existing, null, null)
+                } catch (_: Exception) {
+                }
+                originalName
+            }
+            DuplicatePolicy.RENAME -> {
+                val dot = originalName.lastIndexOf('.')
+                val base = if (dot > 0) originalName.substring(0, dot) else originalName
+                val ext = if (dot > 0) originalName.substring(dot) else ""
+                var index = 1
+                var candidate = "${base}_$index$ext"
+                while (findMediaUri(context, collection, candidate, relativePath) != null) {
+                    index++
+                    candidate = "${base}_$index$ext"
+                }
+                candidate
+            }
+        }
+    }
+
+    private fun queryDisplayName(context: Context, uri: Uri, fallback: String): String {
+        return try {
+            context.contentResolver.query(
+                uri,
+                arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    cursor.getString(0)?.takeIf { it.isNotBlank() } ?: fallback
+                } else {
+                    fallback
+                }
+            } ?: fallback
+        } catch (_: Exception) {
+            fallback
+        }
+    }
+
+    private fun describeSavedUri(context: Context, uri: Uri): DownloadedOutput {
+        var name = uri.lastPathSegment ?: "output"
+        var size = 0L
+        try {
+            context.contentResolver.query(
+                uri,
+                arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    cursor.getString(0)?.takeIf { it.isNotBlank() }?.let { name = it }
+                    val sizeIndex = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                    if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) {
+                        size = cursor.getLong(sizeIndex)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        if (size <= 0L) {
+            try {
+                if (uri.scheme == "file") {
+                    val file = File(uri.path.orEmpty())
+                    if (file.exists()) size = file.length()
+                } else {
+                    context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { descriptor ->
+                        if (descriptor.length >= 0L) size = descriptor.length
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return DownloadedOutput(uri, name, size)
+    }
+
+    private fun saveToGallery(
+        context: Context,
+        file: File,
+        mode: DownloadMode,
+        duplicatePolicy: DuplicatePolicy,
+        displayName: String = file.name
+    ): DownloadedOutput? {
         val isAudio = mode == DownloadMode.YOUTUBE_MP3 || mode == DownloadMode.YOUTUBE_M4A
         val relativePath = getRelativeFolder(mode)
         val mimeType = when (file.extension.lowercase()) {
@@ -59,8 +209,15 @@ object DownloadEngine {
             } else {
                 MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             }
+            val resolvedName = resolveQDisplayName(
+                context,
+                collection,
+                relativePath,
+                displayName,
+                duplicatePolicy
+            ) ?: return null
             val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+                put(MediaStore.MediaColumns.DISPLAY_NAME, resolvedName)
                 put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
                 put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
@@ -80,15 +237,21 @@ object DownloadEngine {
                 context.contentResolver.delete(uri, null, null)
                 throw e
             }
+            return DownloadedOutput(
+                uri,
+                queryDisplayName(context, uri, resolvedName),
+                file.length()
+            )
         } else {
             val base = Environment.getExternalStoragePublicDirectory(
                 if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
             )
             val targetDir = File(base, relativePath.substringAfter('/'))
             if (!targetDir.exists()) targetDir.mkdirs()
-            val target = File(targetDir, file.name)
+            val target = resolvePreQTarget(targetDir, displayName, duplicatePolicy) ?: return null
             file.copyTo(target, overwrite = true)
             StorageHelper.scanFile(context, target)
+            return DownloadedOutput(Uri.fromFile(target), target.name, target.length())
         }
     }
 
@@ -197,18 +360,30 @@ object DownloadEngine {
         return output
     }
 
-    private fun saveThumbnailToGallery(context: Context, file: File) {
+    private fun saveThumbnailToGallery(
+        context: Context,
+        file: File,
+        duplicatePolicy: DuplicatePolicy
+    ): DownloadedOutput? {
         val mimeType = when (file.extension.lowercase()) {
             "png" -> "image/png"
             "webp" -> "image/webp"
             else -> "image/jpeg"
         }
+        val relativePath = "Pictures/MediaDownloader_Thumbnails"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val resolvedName = resolveQDisplayName(
+                context,
+                collection,
+                relativePath,
+                file.name,
+                duplicatePolicy
+            ) ?: return null
             val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+                put(MediaStore.MediaColumns.DISPLAY_NAME, resolvedName)
                 put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/MediaDownloader_Thumbnails")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
             val uri = context.contentResolver.insert(collection, values)
@@ -226,13 +401,19 @@ object DownloadEngine {
                 context.contentResolver.delete(uri, null, null)
                 throw e
             }
+            return DownloadedOutput(
+                uri,
+                queryDisplayName(context, uri, resolvedName),
+                file.length()
+            )
         } else {
             val base = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
             val targetDir = File(base, "MediaDownloader_Thumbnails")
             if (!targetDir.exists()) targetDir.mkdirs()
-            val target = File(targetDir, file.name)
+            val target = resolvePreQTarget(targetDir, file.name, duplicatePolicy) ?: return null
             file.copyTo(target, overwrite = true)
             StorageHelper.scanFile(context, target)
+            return DownloadedOutput(Uri.fromFile(target), target.name, target.length())
         }
     }
 
@@ -246,8 +427,9 @@ object DownloadEngine {
         trimStart: String? = null,
         trimEnd: String? = null,
         compress: Boolean = false,
+        duplicatePolicy: DuplicatePolicy = DuplicatePolicy.RENAME,
         onProgress: (Float, String) -> Unit
-    ) {
+    ): DownloadResult {
         init(context)
         val videoMode = isVideoMode(mode)
         val trimStartSeconds = parseTimeSeconds(trimStart)
@@ -297,6 +479,7 @@ object DownloadEngine {
                 req.addOption("--downloader", "aria2c")
                 req.addOption("--downloader-args", "aria2c:-x8 -s8 -k1M --async-dns=true --async-dns-server=1.1.1.1,8.8.8.8")
             }
+            CookiesManager.applyTo(context, req)
             return req
         }
 
@@ -326,6 +509,9 @@ object DownloadEngine {
         if (downloaded.isEmpty()) {
             throw IllegalStateException("No output file was created")
         }
+        val title = downloaded.firstOrNull()?.nameWithoutExtension?.ifBlank { url } ?: url
+        val outputs = mutableListOf<DownloadedOutput>()
+        var skipped = 0
         when {
             mode == DownloadMode.THUMBNAIL -> {
                 val images = downloaded.filter { it.extension.lowercase() in imageExtensions }
@@ -335,8 +521,14 @@ object DownloadEngine {
                 if (preferred.isEmpty()) {
                     throw IllegalStateException("No thumbnail was created")
                 }
-                preferred.forEach { saveThumbnailToGallery(context, it) }
-                onProgress(1f, "Thumbnail saved")
+                preferred.forEach { file ->
+                    val saved = saveThumbnailToGallery(context, file, duplicatePolicy)
+                    if (saved != null) outputs.add(saved) else skipped++
+                }
+                onProgress(
+                    1f,
+                    if (outputs.isEmpty() && skipped > 0) "Skipped duplicate thumbnail" else "Thumbnail saved"
+                )
             }
             mode == DownloadMode.TIKTOK_SPLIT -> {
                 val splitter = VideoSplitter()
@@ -354,6 +546,7 @@ object DownloadEngine {
                     if (parts.isEmpty()) {
                         throw IllegalStateException("Video splitting produced no output")
                     }
+                    parts.forEach { uri -> outputs.add(describeSavedUri(context, uri)) }
                     totalParts += parts.size
                 }
                 onProgress(1f, "Split video into $totalParts part(s)")
@@ -366,14 +559,79 @@ object DownloadEngine {
                     } else {
                         file
                     }
-                    saveToGallery(context, source, mode)
+                    val displayName = if (source != file) {
+                        val base = file.nameWithoutExtension
+                        val ext = source.extension.ifBlank { "mp4" }
+                        "$base.$ext"
+                    } else {
+                        file.name
+                    }
+                    val saved = saveToGallery(context, source, mode, duplicatePolicy, displayName)
+                    if (saved != null) outputs.add(saved) else skipped++
                 }
                 if (videoMode && (trimStartSeconds != null || trimEndSeconds != null || compress)) {
-                    onProgress(1f, "Video processed")
+                    onProgress(1f, if (outputs.isEmpty() && skipped > 0) "Skipped duplicate" else "Video processed")
                 }
             }
         }
         tempDir.deleteRecursively()
+        return DownloadResult(title, outputs, skipped)
+    }
+
+    fun preview(context: Context, url: String, processId: String): PreviewInfo {
+        init(context)
+        val request = YoutubeDLRequest(url)
+        request.addOption("--dump-json")
+        request.addOption("--no-playlist")
+        CookiesManager.applyTo(context, request)
+        val response = YoutubeDL.getInstance().execute(request, processId) { _, _, _ -> }
+        val jsonLine = response.out.lineSequence()
+            .map { it.trim() }
+            .firstOrNull { it.startsWith("{") }
+            ?: throw IllegalStateException("No metadata returned")
+        val obj = JSONObject(jsonLine)
+        val title = obj.optString("title")
+            .ifBlank { obj.optString("fulltitle") }
+            .ifBlank { "Untitled" }
+        val duration = if (obj.has("duration") && !obj.isNull("duration")) {
+            val value = obj.optDouble("duration", 0.0)
+            if (value > 0.0) value.toLong() else null
+        } else {
+            null
+        }
+        val uploader = firstNonBlank(
+            obj.optString("uploader"),
+            obj.optString("channel"),
+            obj.optString("creator"),
+            obj.optString("uploader_id")
+        )
+        val site = firstNonBlank(
+            obj.optString("extractor_key"),
+            obj.optString("extractor"),
+            obj.optString("webpage_url_domain")
+        )
+        val heights = mutableSetOf<Int>()
+        val formats = obj.optJSONArray("formats")
+        if (formats != null) {
+            for (i in 0 until formats.length()) {
+                val format = formats.optJSONObject(i) ?: continue
+                val height = format.optInt("height", 0)
+                if (height > 0) heights.add(height)
+            }
+        }
+        val topHeight = obj.optInt("height", 0)
+        if (topHeight > 0) heights.add(topHeight)
+        return PreviewInfo(
+            title = title,
+            durationSeconds = duration,
+            uploader = uploader,
+            site = site,
+            heights = heights.sortedDescending()
+        )
+    }
+
+    private fun firstNonBlank(vararg values: String): String {
+        return values.firstOrNull { it.isNotBlank() } ?: ""
     }
 
     fun cancel(processId: String) {

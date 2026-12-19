@@ -1,5 +1,7 @@
 ﻿package com.mediadownloader
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -10,9 +12,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -29,11 +37,115 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
     var trimStart by remember { mutableStateOf("") }
     var trimEnd by remember { mutableStateOf("") }
     var compressEnabled by remember { mutableStateOf(false) }
+    var duplicatePolicy by remember { mutableStateOf(DuplicatePolicy.RENAME) }
+    var showCookiesDialog by remember { mutableStateOf(false) }
+    var cookiesEnabled by remember { mutableStateOf(false) }
+    var cookiesSize by remember { mutableStateOf(0L) }
+    var cookiesText by remember { mutableStateOf("") }
+    var cookiesMessage by remember { mutableStateOf("") }
+    var previewInfo by remember { mutableStateOf<PreviewInfo?>(null) }
+    var previewStatus by remember { mutableStateOf("") }
+    var previewLoading by remember { mutableStateOf(false) }
+    var previewProcessId by remember { mutableStateOf<String?>(null) }
+    var previewJob by remember { mutableStateOf<Job?>(null) }
+    var autoPreview by remember { mutableStateOf(false) }
+    var showHistory by remember { mutableStateOf(false) }
+    var deleteTarget by remember { mutableStateOf<HistoryEntry?>(null) }
     val uiState by DownloadState.state.collectAsState()
     val isRunning = uiState.isRunning
     val progress = uiState.progress
     val statusText = uiState.statusText
     val errors = uiState.errors
+    val history = uiState.history
+
+    val refreshCookies: () -> Unit = {
+        scope.launch {
+            val (enabled, size) = withContext(Dispatchers.IO) {
+                CookiesManager.isEnabled(context) to CookiesManager.sizeBytes(context)
+            }
+            cookiesEnabled = enabled
+            cookiesSize = size
+        }
+    }
+
+    val cookiesImporter = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                try {
+                    val content = withContext(Dispatchers.IO) {
+                        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+                    }
+                    if (content.isBlank()) {
+                        cookiesMessage = "Selected file is empty"
+                    } else {
+                        withContext(Dispatchers.IO) {
+                            CookiesManager.save(context, content)
+                        }
+                        cookiesText = ""
+                        cookiesMessage = "Cookies imported"
+                        refreshCookies()
+                    }
+                } catch (e: Exception) {
+                    cookiesMessage = "Import failed: ${e.message ?: "unknown error"}"
+                }
+            }
+        }
+    }
+
+    val startPreview: () -> Unit = {
+        val raw = urlText.trim()
+        if (raw.isBlank()) {
+            previewStatus = "Enter a URL first"
+        } else {
+            val urls = UrlNormalizer.extractUrls(raw).ifEmpty { listOf(raw) }
+            if (urls.size != 1) {
+                previewStatus = "Preview supports one URL at a time"
+            } else {
+                previewJob?.cancel()
+                previewProcessId?.let { DownloadEngine.cancel(it) }
+                val pid = "preview-${System.nanoTime()}"
+                previewProcessId = pid
+                previewLoading = true
+                previewStatus = "Loading preview..."
+                previewInfo = null
+                previewJob = scope.launch {
+                    try {
+                        val info = withContext(Dispatchers.IO) {
+                            DownloadEngine.preview(context, urls.first(), pid)
+                        }
+                        if (previewProcessId == pid) {
+                            previewInfo = info
+                            previewStatus = ""
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (previewProcessId == pid) {
+                            previewInfo = null
+                            previewStatus = "Preview failed: ${e.message ?: "unknown error"}"
+                        }
+                    } finally {
+                        if (previewProcessId == pid) {
+                            previewLoading = false
+                            previewProcessId = null
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val deleteHistoryEntry: (HistoryEntry, Boolean) -> Unit = { entry, deleteMedia ->
+        deleteTarget = null
+        scope.launch {
+            val updated = withContext(Dispatchers.IO) {
+                DownloadHistory.delete(context, entry.id, deleteMedia)
+            }
+            DownloadState.setHistory(updated)
+        }
+    }
 
     LaunchedEffect(initialUrl) {
         if (initialUrl.isNotBlank()) urlText = initialUrl
@@ -43,6 +155,40 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
         val lastErrors = withContext(Dispatchers.IO) { AppLogger.getLastErrors(5) }
         if (!DownloadState.state.value.isRunning) {
             DownloadState.setErrors(lastErrors)
+        }
+        val savedHistory = withContext(Dispatchers.IO) { DownloadHistory.getAll(context) }
+        DownloadState.setHistory(savedHistory)
+        refreshCookies()
+    }
+
+    LaunchedEffect(urlText) {
+        if (previewProcessId != null) {
+            previewProcessId?.let { DownloadEngine.cancel(it) }
+            previewProcessId = null
+            previewJob?.cancel()
+            previewJob = null
+            previewLoading = false
+            previewInfo = null
+            previewStatus = ""
+        }
+    }
+
+    LaunchedEffect(urlText, autoPreview, isRunning) {
+        if (!autoPreview || isRunning) return@LaunchedEffect
+        val raw = urlText.trim()
+        if (raw.isBlank()) return@LaunchedEffect
+        val urls = UrlNormalizer.extractUrls(raw).ifEmpty { listOf(raw) }
+        if (urls.size != 1) return@LaunchedEffect
+        delay(900)
+        startPreview()
+    }
+
+    val currentPreviewPid by rememberUpdatedState(previewProcessId)
+    val currentPreviewJob by rememberUpdatedState(previewJob)
+    DisposableEffect(Unit) {
+        onDispose {
+            currentPreviewPid?.let { DownloadEngine.cancel(it) }
+            currentPreviewJob?.cancel()
         }
     }
 
@@ -140,6 +286,76 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                 modifier = Modifier.weight(1f)
             ) {
                 Text("Clear")
+            }
+        }
+
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedButton(
+                onClick = { startPreview() },
+                enabled = !previewLoading && !isRunning && urlText.isNotBlank()
+            ) {
+                Text(if (previewLoading) "Loading preview..." else "Preview")
+            }
+            FilterChip(
+                selected = autoPreview,
+                onClick = { autoPreview = !autoPreview },
+                label = { Text("Auto Preview") }
+            )
+            OutlinedButton(onClick = { showCookiesDialog = true }) {
+                val suffix = when {
+                    cookiesSize <= 0L -> ""
+                    cookiesEnabled -> " (on)"
+                    else -> " (off)"
+                }
+                Text("Cookies$suffix")
+            }
+        }
+
+        if (previewStatus.isNotBlank()) {
+            Text(
+                text = previewStatus,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (previewLoading) {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                } else {
+                    MaterialTheme.colorScheme.error
+                }
+            )
+        }
+
+        previewInfo?.let { info ->
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = info.title,
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    val meta = buildList {
+                        info.durationSeconds?.let { add(formatDuration(it)) }
+                        if (info.uploader.isNotBlank()) add(info.uploader)
+                        if (info.site.isNotBlank()) add(info.site)
+                    }.joinToString(" • ")
+                    if (meta.isNotBlank()) {
+                        Text(
+                            text = meta,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (info.heights.isNotEmpty()) {
+                        Text(
+                            text = "Available: " + info.heights.joinToString(", ") { "${it}p" },
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
             }
         }
 
@@ -249,6 +465,28 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
             }
         }
 
+        Text(
+            text = "If file already exists",
+            style = MaterialTheme.typography.labelLarge
+        )
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            listOf(
+                DuplicatePolicy.RENAME to "Rename",
+                DuplicatePolicy.SKIP to "Skip",
+                DuplicatePolicy.OVERWRITE to "Overwrite"
+            ).forEach { (policy, label) ->
+                FilterChip(
+                    selected = duplicatePolicy == policy,
+                    onClick = { duplicatePolicy = policy },
+                    label = { Text(label) }
+                )
+            }
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -275,7 +513,8 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                             allowPlaylist = playlistEnabled && effectivePlatform == "YouTube",
                             trimStart = trimStart.trim(),
                             trimEnd = trimEnd.trim(),
-                            compress = compressEnabled
+                            compress = compressEnabled,
+                            duplicatePolicy = duplicatePolicy
                         )
                     )
                 },
@@ -352,5 +591,288 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                 )
             }
         }
+
+        Spacer(modifier = Modifier.height(8.dp))
+        OutlinedButton(
+            onClick = { showHistory = !showHistory },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(if (showHistory) "Hide History (${history.size})" else "Show History (${history.size})")
+        }
+
+        if (showHistory) {
+            if (history.isEmpty()) {
+                Text(
+                    text = "No history yet",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                history.forEach { entry ->
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = entry.title.ifBlank { entry.url },
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 2
+                            )
+                            val statusLabel = when (entry.status) {
+                                DownloadHistory.STATUS_COMPLETED -> "Completed"
+                                DownloadHistory.STATUS_FAILED -> "Failed"
+                                DownloadHistory.STATUS_SKIPPED -> "Skipped"
+                                else -> entry.status
+                            }
+                            val meta = buildList {
+                                if (entry.platform.isNotBlank()) add(entry.platform)
+                                add(statusLabel)
+                                if (entry.sizeBytes > 0L) add(formatSize(entry.sizeBytes))
+                                add(formatTimestamp(entry.timestamp))
+                            }.joinToString(" • ")
+                            Text(
+                                text = meta,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (entry.status == DownloadHistory.STATUS_FAILED) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                if (entry.uri.isNotBlank()) {
+                                    TextButton(onClick = { DownloadHistory.openEntry(context, entry) }) {
+                                        Text("Open")
+                                    }
+                                    TextButton(onClick = { DownloadHistory.shareEntry(context, entry) }) {
+                                        Text("Share")
+                                    }
+                                }
+                                if (entry.status == DownloadHistory.STATUS_FAILED) {
+                                    TextButton(
+                                        onClick = {
+                                            val raw = entry.url.trim()
+                                            if (raw.isNotBlank()) {
+                                                val mode = DownloadMode.entries.firstOrNull { it.name == entry.mode }
+                                                    ?: selectedMode
+                                                DownloadService.start(
+                                                    context = context,
+                                                    request = DownloadRequest(
+                                                        urls = listOf(raw),
+                                                        mode = mode,
+                                                        quality = selectedQuality,
+                                                        allowPlaylist = false,
+                                                        trimStart = trimStart.trim(),
+                                                        trimEnd = trimEnd.trim(),
+                                                        compress = compressEnabled,
+                                                        duplicatePolicy = duplicatePolicy
+                                                    )
+                                                )
+                                            }
+                                        },
+                                        enabled = !isRunning
+                                    ) {
+                                        Text("Retry")
+                                    }
+                                }
+                                TextButton(onClick = { deleteTarget = entry }) {
+                                    Text("Delete")
+                                }
+                            }
+                        }
+                    }
+                }
+                TextButton(
+                    onClick = {
+                        scope.launch {
+                            withContext(Dispatchers.IO) { DownloadHistory.clear(context) }
+                            DownloadState.setHistory(emptyList())
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Clear history")
+                }
+            }
+        }
+    }
+
+    if (showCookiesDialog) {
+        AlertDialog(
+            onDismissRequest = { showCookiesDialog = false },
+            title = { Text("Cookies") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Paste cookies.txt content or import a .txt file. Used for downloads and previews only when enabled.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Text(
+                        text = if (cookiesSize > 0L) {
+                            "Saved: ${formatSize(cookiesSize)}"
+                        } else {
+                            "No cookies saved"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = cookiesText,
+                        onValueChange = { cookiesText = it },
+                        label = { Text("cookies.txt content") },
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 4,
+                        maxLines = 8
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Enable cookies",
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Switch(
+                            checked = cookiesEnabled,
+                            onCheckedChange = { checked ->
+                                scope.launch {
+                                    withContext(Dispatchers.IO) {
+                                        CookiesManager.setEnabled(context, checked)
+                                    }
+                                    refreshCookies()
+                                }
+                            },
+                            enabled = cookiesSize > 0L
+                        )
+                    }
+                    if (cookiesMessage.isNotBlank()) {
+                        Text(
+                            text = cookiesMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Row {
+                    TextButton(
+                        onClick = {
+                            val content = cookiesText
+                            scope.launch {
+                                try {
+                                    withContext(Dispatchers.IO) {
+                                        CookiesManager.save(context, content)
+                                    }
+                                    cookiesText = ""
+                                    cookiesMessage = "Cookies saved"
+                                    refreshCookies()
+                                } catch (e: Exception) {
+                                    cookiesMessage = "Save failed: ${e.message ?: "unknown error"}"
+                                }
+                            }
+                        },
+                        enabled = cookiesText.isNotBlank()
+                    ) {
+                        Text("Save")
+                    }
+                    TextButton(onClick = { showCookiesDialog = false }) {
+                        Text("Close")
+                    }
+                }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(
+                        onClick = {
+                            cookiesImporter.launch(arrayOf("text/plain", "*/*"))
+                        }
+                    ) {
+                        Text("Import .txt")
+                    }
+                    TextButton(
+                        onClick = {
+                            scope.launch {
+                                withContext(Dispatchers.IO) { CookiesManager.clear(context) }
+                                cookiesText = ""
+                                cookiesMessage = "Cookies cleared"
+                                refreshCookies()
+                            }
+                        }
+                    ) {
+                        Text("Clear")
+                    }
+                }
+            }
+        )
+    }
+
+    deleteTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            title = { Text("Delete history entry?") },
+            text = {
+                val base = "Remove \"${target.title.ifBlank { target.url }}\" from history."
+                Text(
+                    if (target.uri.isNotBlank()) "$base You can also delete the saved file." else base
+                )
+            },
+            confirmButton = {
+                Row {
+                    if (target.uri.isNotBlank()) {
+                        TextButton(onClick = { deleteHistoryEntry(target, true) }) {
+                            Text("Delete file too")
+                        }
+                    }
+                    TextButton(onClick = { deleteHistoryEntry(target, false) }) {
+                        Text("Remove entry")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTarget = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+}
+
+private fun formatDuration(seconds: Long): String {
+    val total = seconds.coerceAtLeast(0L)
+    val hours = total / 3600
+    val minutes = (total % 3600) / 60
+    val secs = total % 60
+    return if (hours > 0) {
+        String.format(Locale.US, "%d:%02d:%02d", hours, minutes, secs)
+    } else {
+        String.format(Locale.US, "%02d:%02d", minutes, secs)
+    }
+}
+
+private fun formatSize(bytes: Long): String {
+    if (bytes <= 0L) return "—"
+    val kb = 1024.0
+    val mb = kb * 1024.0
+    val gb = mb * 1024.0
+    return when {
+        bytes >= gb -> String.format(Locale.US, "%.2f GB", bytes / gb)
+        bytes >= mb -> String.format(Locale.US, "%.1f MB", bytes / mb)
+        bytes >= kb -> String.format(Locale.US, "%.1f KB", bytes / kb)
+        else -> "$bytes B"
+    }
+}
+
+private fun formatTimestamp(timestamp: Long): String {
+    return try {
+        SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date(timestamp))
+    } catch (_: Exception) {
+        ""
     }
 }
