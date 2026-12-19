@@ -6,12 +6,22 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
 import java.io.File
+import java.io.IOException
 import java.text.SimpleDateFormat
+import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -21,14 +31,28 @@ data class WebPageArchiveResult(
     val assetsDownloaded: Int,
     val failedAssets: List<String>,
     val title: String = "",
-    val pageSizeBytes: Long = 0L
+    val pageSizeBytes: Long = 0L,
+    val pagesDownloaded: Int = 1,
+    val failedPages: List<String> = emptyList()
 ) {
     fun summary(): String {
-        val base = "$assetsDownloaded asset(s) saved"
-        if (failedAssets.isEmpty()) return base
-        val preview = failedAssets.take(3).joinToString("; ")
-        val extra = if (failedAssets.size > 3) "; +${failedAssets.size - 3} more" else ""
-        return "$base, ${failedAssets.size} failed: $preview$extra"
+        val base = if (pagesDownloaded > 1) {
+            "$pagesDownloaded page(s), $assetsDownloaded asset(s) saved"
+        } else {
+            "$assetsDownloaded asset(s) saved"
+        }
+        val parts = mutableListOf(base)
+        if (failedAssets.isNotEmpty()) {
+            val preview = failedAssets.take(3).joinToString("; ")
+            val extra = if (failedAssets.size > 3) "; +${failedAssets.size - 3} more" else ""
+            parts.add("${failedAssets.size} failed: $preview$extra")
+        }
+        if (failedPages.isNotEmpty()) {
+            val preview = failedPages.take(3).joinToString("; ")
+            val extra = if (failedPages.size > 3) "; +${failedPages.size - 3} more" else ""
+            parts.add("${failedPages.size} page(s) failed: $preview$extra")
+        }
+        return parts.joinToString(", ")
     }
 }
 
@@ -41,6 +65,17 @@ object WebPageArchiver {
 
     private val cssUrlRegex = Regex("""url\(\s*(['"]?)([^'")]+?)\1\s*\)""", RegexOption.IGNORE_CASE)
 
+    private val skippedPageExtensions = setOf(
+        "jpg", "jpeg", "png", "gif", "webp", "svg", "ico", "bmp", "tif", "tiff", "avif", "heic",
+        "mp3", "mp4", "m4a", "m4v", "wav", "ogg", "oga", "flac", "aac", "wma", "webm", "mov",
+        "avi", "mkv", "flv", "wmv", "3gp",
+        "zip", "rar", "7z", "tar", "gz", "bz2", "xz",
+        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+        "exe", "msi", "apk", "dmg", "iso", "deb", "rpm",
+        "css", "js", "mjs", "json", "xml", "rss", "atom",
+        "woff", "woff2", "ttf", "otf", "eot"
+    )
+
     private class AssetDownloadTracker {
         var downloaded = 0
         val failures = mutableListOf<String>()
@@ -50,6 +85,34 @@ object WebPageArchiver {
             if (failures.none { it == entry }) failures.add(entry)
         }
     }
+
+    private class AssetStore(
+        private val assetsDir: File,
+        private val tracker: AssetDownloadTracker
+    ) {
+        private val resolved = mutableMapOf<String, String?>()
+        private var index = 0
+
+        suspend fun fetch(url: String, fallbackName: String): String? {
+            val key = normalizeAssetUrl(url) ?: return null
+            if (resolved.containsKey(key)) return resolved[key]
+            val fileName = buildAssetName(assetsDir, key, fallbackName, index++)
+            val file = downloadAsset(key, assetsDir, fileName, tracker)
+            val local = file?.let { "assets/${it.name}" }
+            resolved[key] = local
+            return local
+        }
+
+        fun localFile(path: String): File = File(assetsDir, path.removePrefix("assets/"))
+    }
+
+    private data class CrawlTarget(val url: String, val depth: Int)
+
+    private data class CrawledPage(
+        val url: String,
+        val fileName: String,
+        val document: Document
+    )
 
     private fun sanitize(name: String): String {
         return name
@@ -71,9 +134,9 @@ object WebPageArchiver {
         return File(context.cacheDir, "web_${System.currentTimeMillis()}").apply { mkdirs() }
     }
 
-    private fun fetchHtml(url: String): String {
+    private suspend fun fetchHtml(url: String): String {
         val request = Request.Builder().url(url).build()
-        return client.newCall(request).execute().use { response ->
+        return execute(request).use { response ->
             if (!response.isSuccessful) {
                 throw IllegalStateException("HTTP ${response.code} while fetching $url")
             }
@@ -81,7 +144,29 @@ object WebPageArchiver {
         }
     }
 
-    fun saveHtmlOnly(context: Context, url: String): Uri {
+    private suspend fun execute(request: Request): Response {
+        val call = client.newCall(request)
+        return suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (continuation.isActive) {
+                        continuation.resumeWith(Result.failure(e))
+                    }
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (continuation.isActive) {
+                        continuation.resumeWith(Result.success(response))
+                    } else {
+                        response.close()
+                    }
+                }
+            })
+        }
+    }
+
+    suspend fun saveHtmlOnly(context: Context, url: String): Uri {
         val html = fetchHtml(url)
         val doc = Jsoup.parse(html, url)
         val staging = createStagingDir(context)
@@ -94,57 +179,17 @@ object WebPageArchiver {
         }
     }
 
-    fun saveComplete(context: Context, url: String): WebPageArchiveResult {
+    suspend fun saveComplete(context: Context, url: String): WebPageArchiveResult {
         val html = fetchHtml(url)
         val doc = Jsoup.parse(html, url)
         val staging = createStagingDir(context)
         val assetsDir = File(staging, "assets").apply { mkdirs() }
         val tracker = AssetDownloadTracker()
-        var assetIndex = 0
+        val store = AssetStore(assetsDir, tracker)
+        val processedCss = mutableSetOf<String>()
 
         try {
-            doc.select("img[src]").forEach { img ->
-                val absUrl = img.absUrl("src")
-                if (absUrl.startsWith("http", ignoreCase = true)) {
-                    val fileName = buildAssetName(assetsDir, absUrl, "image", assetIndex++)
-                    downloadAsset(absUrl, assetsDir, fileName, tracker)?.let { file ->
-                        img.attr("src", "assets/${file.name}")
-                    }
-                }
-            }
-
-            doc.select("img[srcset], source[srcset]").forEach { element ->
-                val srcset = element.attr("srcset")
-                if (srcset.isNotBlank()) {
-                    val baseUri = element.baseUri().ifBlank { url }
-                    val rewritten = rewriteSrcset(srcset, baseUri, assetsDir, tracker) { assetIndex++ }
-                    if (rewritten != srcset) {
-                        element.attr("srcset", rewritten)
-                    }
-                }
-            }
-
-            doc.select("script[src]").forEach { script ->
-                val absUrl = script.absUrl("src")
-                if (absUrl.startsWith("http", ignoreCase = true)) {
-                    val fileName = buildAssetName(assetsDir, absUrl, "script.js", assetIndex++)
-                    downloadAsset(absUrl, assetsDir, fileName, tracker)?.let { file ->
-                        script.attr("src", "assets/${file.name}")
-                    }
-                }
-            }
-
-            doc.select("link[rel=stylesheet][href]").forEach { link ->
-                val absUrl = link.absUrl("href")
-                if (absUrl.startsWith("http", ignoreCase = true)) {
-                    val fileName = buildAssetName(assetsDir, absUrl, "style.css", assetIndex++)
-                    downloadAsset(absUrl, assetsDir, fileName, tracker)?.let { file ->
-                        link.attr("href", "assets/${file.name}")
-                        rewriteCssUrls(file, absUrl, assetsDir, tracker) { assetIndex++ }
-                    }
-                }
-            }
-
+            rewritePageAssets(doc, url, store, processedCss)
             val relativeFolder = outputFolder(doc.title())
             val pageFile = File(staging, "page.html")
             pageFile.writeText(doc.outerHtml(), Charsets.UTF_8)
@@ -167,12 +212,159 @@ object WebPageArchiver {
         }
     }
 
-    private fun rewriteSrcset(
+    suspend fun saveCrawl(
+        context: Context,
+        url: String,
+        depth: Int = 1,
+        maxPages: Int = 30,
+        onProgress: (String) -> Unit = {}
+    ): WebPageArchiveResult {
+        val startUrl = normalizePageUrl(url)
+            ?: throw IllegalArgumentException("Invalid webpage URL: $url")
+        val startHost = startUrl.toHttpUrlOrNull()?.host
+            ?: throw IllegalArgumentException("Invalid webpage URL: $url")
+        val depthLimit = depth.coerceIn(1, 3)
+        val pageLimit = maxPages.coerceIn(1, 50)
+        val staging = createStagingDir(context)
+        val assetsDir = File(staging, "assets").apply { mkdirs() }
+        val tracker = AssetDownloadTracker()
+        val store = AssetStore(assetsDir, tracker)
+        val processedCss = mutableSetOf<String>()
+        val queue = ArrayDeque<CrawlTarget>()
+        val seen = mutableSetOf(startUrl)
+        val pages = mutableListOf<CrawledPage>()
+        val usedFileNames = mutableSetOf<String>()
+        val failedPages = mutableListOf<String>()
+        queue.addLast(CrawlTarget(startUrl, 0))
+        var attempts = 0
+        var title = "page"
+        var primaryFile = "index.html"
+
+        try {
+            while (queue.isNotEmpty() && attempts < pageLimit) {
+                currentCoroutineContext().ensureActive()
+                val target = queue.removeFirst()
+                attempts++
+                onProgress("[${attempts}/$pageLimit] Fetching ${target.url}")
+                val html = try {
+                    fetchHtml(target.url)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    if (pages.isEmpty() && target.depth == 0) throw e
+                    val reason = e.message ?: e.javaClass.simpleName
+                    failedPages.add("${target.url} ($reason)")
+                    AppLogger.log("Crawl page failed: ${target.url}: $reason")
+                    continue
+                }
+
+                val doc = Jsoup.parse(html, target.url)
+                rewritePageAssets(doc, target.url, store, processedCss)
+                val preferred = if (pages.isEmpty()) "index" else pageSlug(target.url)
+                val fileName = nextPageFileName(preferred, usedFileNames)
+                if (pages.isEmpty()) {
+                    title = doc.title().ifBlank { "page" }
+                    primaryFile = fileName
+                }
+                pages.add(CrawledPage(target.url, fileName, doc))
+
+                if (target.depth < depthLimit) {
+                    doc.select("a[href]").forEach { anchor ->
+                        val absUrl = resolveHttpUrl(target.url, anchor.attr("href"))
+                            ?: return@forEach
+                        val pageUrl = normalizePageUrl(absUrl) ?: return@forEach
+                        if (isAllowedCrawlPage(pageUrl, startHost) && seen.add(pageUrl)) {
+                            queue.addLast(CrawlTarget(pageUrl, target.depth + 1))
+                        }
+                    }
+                }
+            }
+
+            if (pages.isEmpty()) {
+                throw IllegalStateException("No pages could be fetched")
+            }
+
+            val fileNameByUrl = pages.associate { it.url to it.fileName }
+            pages.forEach { page ->
+                currentCoroutineContext().ensureActive()
+                page.document.select("a[href]").forEach { anchor ->
+                    val absUrl = resolveHttpUrl(page.url, anchor.attr("href")) ?: return@forEach
+                    val pageUrl = normalizePageUrl(absUrl) ?: return@forEach
+                    val localFile = fileNameByUrl[pageUrl] ?: return@forEach
+                    val fragment = absUrl.toHttpUrlOrNull()?.fragment
+                    anchor.attr(
+                        "href",
+                        if (fragment.isNullOrBlank()) localFile else "$localFile#$fragment"
+                    )
+                }
+                File(staging, page.fileName).writeText(page.document.outerHtml(), Charsets.UTF_8)
+            }
+
+            val relativeFolder = outputFolder(title)
+            val pageSize = pages.sumOf { File(staging, it.fileName).length() }
+            val primaryUri = publishCrawl(context, staging, relativeFolder, primaryFile)
+            val result = WebPageArchiveResult(
+                pageUri = primaryUri,
+                assetsDownloaded = tracker.downloaded,
+                failedAssets = tracker.failures.toList(),
+                title = title,
+                pageSizeBytes = pageSize,
+                pagesDownloaded = pages.size,
+                failedPages = failedPages.toList()
+            )
+            if (result.failedAssets.isNotEmpty() || result.failedPages.isNotEmpty()) {
+                AppLogger.log("Webpage crawl: ${result.summary()}")
+            }
+            return result
+        } finally {
+            staging.deleteRecursively()
+        }
+    }
+
+    private suspend fun rewritePageAssets(
+        doc: Document,
+        pageUrl: String,
+        store: AssetStore,
+        processedCss: MutableSet<String>
+    ) {
+        doc.select("img[src]").forEach { img ->
+            val absUrl = resolveHttpUrl(pageUrl, img.attr("src")) ?: return@forEach
+            val local = store.fetch(absUrl, "image") ?: return@forEach
+            img.attr("src", local)
+        }
+
+        doc.select("img[srcset], source[srcset]").forEach { element ->
+            val srcset = element.attr("srcset")
+            if (srcset.isNotBlank()) {
+                val rewritten = rewriteSrcset(srcset, pageUrl, store)
+                if (rewritten != srcset) {
+                    element.attr("srcset", rewritten)
+                }
+            }
+        }
+
+        doc.select("script[src]").forEach { script ->
+            val absUrl = resolveHttpUrl(pageUrl, script.attr("src")) ?: return@forEach
+            val local = store.fetch(absUrl, "script.js") ?: return@forEach
+            script.attr("src", local)
+        }
+
+        doc.select("link[rel=stylesheet][href]").forEach { link ->
+            val absUrl = resolveHttpUrl(pageUrl, link.attr("href")) ?: return@forEach
+            val local = store.fetch(absUrl, "style.css") ?: return@forEach
+            link.attr("href", local)
+            val key = normalizeAssetUrl(absUrl) ?: absUrl
+            if (processedCss.add(key)) {
+                rewriteCssUrls(store.localFile(local), absUrl, store)
+            }
+        }
+    }
+
+    private suspend fun rewriteSrcset(
         srcset: String,
         baseUrl: String,
-        assetsDir: File,
-        tracker: AssetDownloadTracker,
-        nextIndex: () -> Int
+        store: AssetStore
     ): String {
         val rewritten = srcset.split(Regex(""",\s*""")).mapNotNull { raw ->
             val candidate = raw.trim()
@@ -181,25 +373,22 @@ object WebPageArchiver {
             val urlToken = parts[0]
             val descriptor = parts.getOrNull(1)?.trim().orEmpty()
             val absUrl = resolveHttpUrl(baseUrl, urlToken) ?: return@mapNotNull candidate
-            val fileName = buildAssetName(assetsDir, absUrl, "image", nextIndex())
-            val file = downloadAsset(absUrl, assetsDir, fileName, tracker) ?: return@mapNotNull candidate
-            val local = "assets/${file.name}"
+            val local = store.fetch(absUrl, "image") ?: return@mapNotNull candidate
             if (descriptor.isNotEmpty()) "$local $descriptor" else local
         }
         return rewritten.joinToString(", ")
     }
 
-    private fun rewriteCssUrls(
+    private suspend fun rewriteCssUrls(
         cssFile: File,
         cssUrl: String,
-        assetsDir: File,
-        tracker: AssetDownloadTracker,
-        nextIndex: () -> Int
+        store: AssetStore
     ) {
         val cssText = try {
             cssFile.readText(Charsets.UTF_8)
         } catch (e: Exception) {
-            tracker.recordFailure(cssUrl, "unreadable CSS: ${e.message ?: e.javaClass.simpleName}")
+            currentCoroutineContext().ensureActive()
+            AppLogger.log("Crawl CSS unreadable: $cssUrl: ${e.message ?: e.javaClass.simpleName}")
             return
         }
         val matches = cssUrlRegex.findAll(cssText).toList()
@@ -209,16 +398,16 @@ object WebPageArchiver {
         var last = 0
         var changed = false
         for (match in matches) {
+            currentCoroutineContext().ensureActive()
             out.append(cssText, last, match.range.first)
             val rawUrl = match.groupValues[2]
             val absUrl = resolveHttpUrl(cssUrl, rawUrl)
             if (absUrl == null) {
                 out.append(match.value)
             } else {
-                val fileName = buildAssetName(assetsDir, absUrl, "asset", nextIndex())
-                val file = downloadAsset(absUrl, assetsDir, fileName, tracker)
-                if (file != null) {
-                    out.append("url(\"${file.name}\")")
+                val local = store.fetch(absUrl, "asset")
+                if (local != null) {
+                    out.append("url(\"${local.removePrefix("assets/")}\")")
                     changed = true
                 } else {
                     out.append(match.value)
@@ -231,7 +420,8 @@ object WebPageArchiver {
             try {
                 cssFile.writeText(out.toString(), Charsets.UTF_8)
             } catch (e: Exception) {
-                tracker.recordFailure(cssUrl, "failed to rewrite CSS: ${e.message ?: e.javaClass.simpleName}")
+                currentCoroutineContext().ensureActive()
+                AppLogger.log("Crawl CSS rewrite failed: $cssUrl: ${e.message ?: e.javaClass.simpleName}")
             }
         }
     }
@@ -243,6 +433,11 @@ object WebPageArchiver {
         if (lower.startsWith("data:") ||
             lower.startsWith("blob:") ||
             lower.startsWith("javascript:") ||
+            lower.startsWith("mailto:") ||
+            lower.startsWith("tel:") ||
+            lower.startsWith("sms:") ||
+            lower.startsWith("ftp:") ||
+            lower.startsWith("file:") ||
             lower.startsWith("about:") ||
             lower.startsWith("#")
         ) {
@@ -254,6 +449,47 @@ object WebPageArchiver {
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun normalizeAssetUrl(url: String): String? {
+        return try {
+            url.toHttpUrlOrNull()?.newBuilder()?.fragment(null)?.build()?.toString()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun normalizePageUrl(url: String): String? {
+        val parsed = url.trim().toHttpUrlOrNull() ?: return null
+        if (parsed.scheme != "http" && parsed.scheme != "https") return null
+        return parsed.newBuilder().fragment(null).build().toString()
+    }
+
+    private fun isAllowedCrawlPage(url: String, startHost: String): Boolean {
+        val parsed = url.toHttpUrlOrNull() ?: return false
+        if (!parsed.host.equals(startHost, ignoreCase = true)) return false
+        val lastSegment = parsed.pathSegments.lastOrNull().orEmpty()
+        val dot = lastSegment.lastIndexOf('.')
+        if (dot <= 0 || dot == lastSegment.lastIndex) return true
+        val extension = lastSegment.substring(dot + 1).lowercase(Locale.US)
+        return extension !in skippedPageExtensions
+    }
+
+    private fun pageSlug(url: String): String {
+        val parsed = url.toHttpUrlOrNull() ?: return "page"
+        val segment = parsed.pathSegments.lastOrNull().orEmpty()
+        return segment.substringBeforeLast('.', segment).ifBlank { "page" }
+    }
+
+    private fun nextPageFileName(preferred: String, used: MutableSet<String>): String {
+        val base = sanitize(preferred).take(45).trim('_').ifBlank { "page" }
+        var candidate = "$base.html"
+        var suffix = 2
+        while (!used.add(candidate.lowercase(Locale.US))) {
+            candidate = "${base}_$suffix.html"
+            suffix++
+        }
+        return candidate
     }
 
     private fun buildAssetName(assetsDir: File, url: String, fallbackName: String, index: Int): String {
@@ -274,7 +510,7 @@ object WebPageArchiver {
         return candidate
     }
 
-    private fun downloadAsset(
+    private suspend fun downloadAsset(
         url: String,
         dir: File,
         fileName: String,
@@ -282,7 +518,7 @@ object WebPageArchiver {
     ): File? {
         return try {
             val req = Request.Builder().url(url).build()
-            client.newCall(req).execute().use { resp ->
+            execute(req).use { resp ->
                 if (!resp.isSuccessful) {
                     tracker.recordFailure(url, "HTTP ${resp.code}")
                     return null
@@ -297,7 +533,10 @@ object WebPageArchiver {
                 tracker.downloaded++
                 outFile
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
             tracker.recordFailure(url, e.message ?: e.javaClass.simpleName)
             null
         }
@@ -317,6 +556,41 @@ object WebPageArchiver {
             val targetDir = File(docsDir, relativeFolder)
             copyDir(stagingDir, targetDir)
             return Uri.fromFile(File(targetDir, "page.html"))
+        }
+    }
+
+    private suspend fun publishCrawl(
+        context: Context,
+        stagingDir: File,
+        relativeFolder: String,
+        primaryFileName: String
+    ): Uri {
+        currentCoroutineContext().ensureActive()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val htmlFiles = stagingDir.listFiles()
+                ?.filter { it.isFile && it.extension.equals("html", ignoreCase = true) }
+                ?.sortedBy { if (it.name == primaryFileName) 0 else 1 }
+                .orEmpty()
+            var primaryUri: Uri? = null
+            htmlFiles.forEach { file ->
+                currentCoroutineContext().ensureActive()
+                val uri = publishToMediaStore(context, stagingDir, file, relativeFolder)
+                if (file.name == primaryFileName) primaryUri = uri
+            }
+            File(stagingDir, "assets").listFiles()
+                ?.filter { it.isFile }
+                ?.sortedBy { it.name }
+                ?.forEach { asset ->
+                    currentCoroutineContext().ensureActive()
+                    publishToMediaStore(context, stagingDir, asset, relativeFolder)
+                }
+            return primaryUri
+                ?: throw IllegalStateException("Failed to publish crawled pages")
+        } else {
+            val docsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+            val targetDir = File(docsDir, relativeFolder)
+            copyDir(stagingDir, targetDir)
+            return Uri.fromFile(File(targetDir, primaryFileName))
         }
     }
 

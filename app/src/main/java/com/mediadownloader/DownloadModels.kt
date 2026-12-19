@@ -38,7 +38,8 @@ enum class DownloadMode {
     FACEBOOK_BEST,
     THUMBNAIL,
     WEBPAGE_COMPLETE,
-    WEBPAGE_HTML
+    WEBPAGE_HTML,
+    WEBPAGE_CRAWL
 }
 
 enum class DownloadStatus {

@@ -45,7 +45,9 @@ data class DownloadRequest(
     val trimStart: String? = null,
     val trimEnd: String? = null,
     val compress: Boolean = false,
-    val duplicatePolicy: DuplicatePolicy = DuplicatePolicy.RENAME
+    val duplicatePolicy: DuplicatePolicy = DuplicatePolicy.RENAME,
+    val crawlDepth: Int = 1,
+    val crawlMaxPages: Int = 30
 )
 
 object DownloadState {
@@ -125,7 +127,10 @@ class DownloadService : Service() {
     }
 
     private fun historyPlatform(url: String, mode: DownloadMode): String {
-        return if (mode == DownloadMode.WEBPAGE_COMPLETE || mode == DownloadMode.WEBPAGE_HTML) {
+        return if (mode == DownloadMode.WEBPAGE_COMPLETE ||
+            mode == DownloadMode.WEBPAGE_HTML ||
+            mode == DownloadMode.WEBPAGE_CRAWL
+        ) {
             "WebPage"
         } else {
             DownloadHistory.platformLabel(url)
@@ -231,6 +236,53 @@ class DownloadService : Service() {
                                         it.copy(
                                             progress = (index + 1f) / total,
                                             statusText = "${prefix}HTML saved to Documents/MediaDownloader_WebPages",
+                                            history = updatedHistory
+                                        )
+                                    }
+                                    updateNotification(force = true)
+                                }
+                                DownloadMode.WEBPAGE_CRAWL -> {
+                                    DownloadState.update {
+                                        it.copy(statusText = "${prefix}Crawling website...")
+                                    }
+                                    updateNotification(force = true)
+                                    val result = WebPageArchiver.saveCrawl(
+                                        context = this@DownloadService,
+                                        url = normalized,
+                                        depth = request.crawlDepth,
+                                        maxPages = request.crawlMaxPages
+                                    ) { message ->
+                                        if (activeProcessId == processId) {
+                                            DownloadState.update {
+                                                it.copy(statusText = "$prefix$message")
+                                            }
+                                            updateNotification()
+                                        }
+                                    }
+                                    val latestErrors = if (result.failedAssets.isNotEmpty() ||
+                                        result.failedPages.isNotEmpty()
+                                    ) {
+                                        AppLogger.getLastErrors(5)
+                                    } else {
+                                        null
+                                    }
+                                    val historyEntry = HistoryEntry(
+                                        id = UUID.randomUUID().toString(),
+                                        url = normalized,
+                                        title = result.title.ifBlank { "WebPage Archive" },
+                                        platform = "WebPage",
+                                        timestamp = System.currentTimeMillis(),
+                                        sizeBytes = result.pageSizeBytes,
+                                        uri = result.pageUri.toString(),
+                                        status = DownloadHistory.STATUS_COMPLETED,
+                                        mode = request.mode.name
+                                    )
+                                    val updatedHistory = DownloadHistory.add(this@DownloadService, historyEntry)
+                                    DownloadState.update { state ->
+                                        state.copy(
+                                            progress = (index + 1f) / total,
+                                            statusText = "${prefix}Saved to Documents/MediaDownloader_WebPages (${result.summary()})",
+                                            errors = latestErrors ?: state.errors,
                                             history = updatedHistory
                                         )
                                     }
@@ -491,7 +543,9 @@ class DownloadService : Service() {
             compress = intent.getBooleanExtra(EXTRA_COMPRESS, false),
             duplicatePolicy = intent.getStringExtra(EXTRA_DUPLICATE_POLICY)
                 ?.let { name -> DuplicatePolicy.entries.firstOrNull { it.name == name } }
-                ?: DuplicatePolicy.RENAME
+                ?: DuplicatePolicy.RENAME,
+            crawlDepth = intent.getIntExtra(EXTRA_CRAWL_DEPTH, 1),
+            crawlMaxPages = intent.getIntExtra(EXTRA_CRAWL_MAX_PAGES, 30)
         )
     }
 
@@ -509,6 +563,8 @@ class DownloadService : Service() {
         private const val EXTRA_TRIM_END = "extra_trim_end"
         private const val EXTRA_COMPRESS = "extra_compress"
         private const val EXTRA_DUPLICATE_POLICY = "extra_duplicate_policy"
+        private const val EXTRA_CRAWL_DEPTH = "extra_crawl_depth"
+        private const val EXTRA_CRAWL_MAX_PAGES = "extra_crawl_max_pages"
 
         fun start(context: Context, request: DownloadRequest) {
             val intent = Intent(context.applicationContext, DownloadService::class.java).apply {
@@ -521,6 +577,8 @@ class DownloadService : Service() {
                 putExtra(EXTRA_TRIM_END, request.trimEnd)
                 putExtra(EXTRA_COMPRESS, request.compress)
                 putExtra(EXTRA_DUPLICATE_POLICY, request.duplicatePolicy.name)
+                putExtra(EXTRA_CRAWL_DEPTH, request.crawlDepth)
+                putExtra(EXTRA_CRAWL_MAX_PAGES, request.crawlMaxPages)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)

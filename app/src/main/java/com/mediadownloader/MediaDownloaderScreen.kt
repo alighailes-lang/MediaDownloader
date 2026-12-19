@@ -38,6 +38,8 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
     var trimEnd by remember { mutableStateOf("") }
     var compressEnabled by remember { mutableStateOf(false) }
     var duplicatePolicy by remember { mutableStateOf(DuplicatePolicy.RENAME) }
+    var crawlDepth by remember { mutableStateOf(1) }
+    var crawlMaxPages by remember { mutableStateOf(30) }
     var showCookiesDialog by remember { mutableStateOf(false) }
     var cookiesEnabled by remember { mutableStateOf(false) }
     var cookiesSize by remember { mutableStateOf(0L) }
@@ -227,7 +229,8 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
             )
             "WebPage" -> listOf(
                 "Complete (HTML+Assets)" to DownloadMode.WEBPAGE_COMPLETE,
-                "HTML Only" to DownloadMode.WEBPAGE_HTML
+                "HTML Only" to DownloadMode.WEBPAGE_HTML,
+                "Crawl (Links)" to DownloadMode.WEBPAGE_CRAWL
             )
             else -> listOf(
                 "Best Video" to DownloadMode.YOUTUBE_BEST,
@@ -405,6 +408,43 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
             }
         }
 
+        if (selectedMode == DownloadMode.WEBPAGE_CRAWL) {
+            Text(
+                text = "Depth",
+                style = MaterialTheme.typography.labelLarge
+            )
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf(1, 2, 3).forEach { depth ->
+                    FilterChip(
+                        selected = crawlDepth == depth,
+                        onClick = { crawlDepth = depth },
+                        label = { Text("$depth") }
+                    )
+                }
+            }
+            Text(
+                text = "Max Pages",
+                style = MaterialTheme.typography.labelLarge
+            )
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf(10, 20, 30, 50).forEach { pages ->
+                    FilterChip(
+                        selected = crawlMaxPages == pages,
+                        onClick = { crawlMaxPages = pages },
+                        label = { Text("$pages") }
+                    )
+                }
+            }
+        }
+
         if (isVideoMode) {
             Text(
                 text = "Quality",
@@ -524,7 +564,9 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                             trimStart = trimStart.trim(),
                             trimEnd = trimEnd.trim(),
                             compress = compressEnabled,
-                            duplicatePolicy = duplicatePolicy
+                            duplicatePolicy = duplicatePolicy,
+                            crawlDepth = crawlDepth,
+                            crawlMaxPages = crawlMaxPages
                         )
                     )
                 },
@@ -680,7 +722,9 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                                                         trimStart = trimStart.trim(),
                                                         trimEnd = trimEnd.trim(),
                                                         compress = compressEnabled,
-                                                        duplicatePolicy = duplicatePolicy
+                                                        duplicatePolicy = duplicatePolicy,
+                                                        crawlDepth = crawlDepth,
+                                                        crawlMaxPages = crawlMaxPages
                                                     )
                                                 )
                                             }
