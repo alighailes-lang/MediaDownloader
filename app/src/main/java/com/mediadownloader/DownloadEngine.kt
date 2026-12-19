@@ -91,11 +91,31 @@ object DownloadEngine {
         }
     }
 
+    private fun qualityFormat(mode: DownloadMode, quality: String): String? {
+        val height = when (quality) {
+            "1080p" -> 1080
+            "720p" -> 720
+            "480p" -> 480
+            else -> return null
+        }
+        val isVideoMode = when (mode) {
+            DownloadMode.TIKTOK_BEST,
+            DownloadMode.TIKTOK_SPLIT,
+            DownloadMode.YOUTUBE_BEST,
+            DownloadMode.FACEBOOK_BEST -> true
+            else -> false
+        }
+        if (!isVideoMode) return null
+        return "bv*[height=$height]+ba/b[height=$height]/bv*+ba/b"
+    }
+
     fun download(
         context: Context,
         url: String,
         mode: DownloadMode,
         processId: String,
+        quality: String = "Best",
+        allowPlaylist: Boolean = false,
         onProgress: (Float, String) -> Unit
     ) {
         init(context)
@@ -108,7 +128,9 @@ object DownloadEngine {
             req.addOption("-o", "%(title).60s.%(ext)s")
             req.addOption("--no-mtime")
             req.addOption("--restrict-filenames")
-            req.addOption("--no-playlist")
+            if (!allowPlaylist) {
+                req.addOption("--no-playlist")
+            }
             if (mode == DownloadMode.YOUTUBE_MP3) {
                 req.addOption("-x")
                 req.addOption("--audio-format", "mp3")
@@ -118,6 +140,8 @@ object DownloadEngine {
             }
             if (fallbackM3u8) {
                 req.addOption("-f", "b[protocol^=m3u8]/best")
+            } else {
+                qualityFormat(mode, quality)?.let { req.addOption("-f", it) }
             }
             if (useAria2c && !isTikTok) {
                 req.addOption("--downloader", "aria2c")

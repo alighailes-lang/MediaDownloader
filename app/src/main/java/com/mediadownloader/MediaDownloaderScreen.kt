@@ -13,6 +13,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
@@ -27,6 +28,8 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
     var urlText by remember { mutableStateOf(initialUrl) }
     var selectedPlatform by remember { mutableStateOf("Auto") }
     var selectedMode by remember { mutableStateOf(DownloadMode.TIKTOK_BEST) }
+    var selectedQuality by remember { mutableStateOf("Best") }
+    var playlistEnabled by remember { mutableStateOf(false) }
     var isRunning by remember { mutableStateOf(false) }
     var progress by remember { mutableFloatStateOf(0f) }
     var statusText by remember { mutableStateOf("Ready") }
@@ -81,6 +84,11 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
             selectedMode = modeOptions.first().second
         }
     }
+
+    val isVideoMode = selectedMode == DownloadMode.TIKTOK_BEST ||
+        selectedMode == DownloadMode.TIKTOK_SPLIT ||
+        selectedMode == DownloadMode.YOUTUBE_BEST ||
+        selectedMode == DownloadMode.FACEBOOK_BEST
 
     DisposableEffect(Unit) {
         onDispose {
@@ -174,6 +182,40 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
             }
         }
 
+        if (isVideoMode) {
+            Text(
+                text = "Quality",
+                style = MaterialTheme.typography.labelLarge
+            )
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf("Best", "1080p", "720p", "480p").forEach { quality ->
+                    FilterChip(
+                        selected = selectedQuality == quality,
+                        onClick = { selectedQuality = quality },
+                        label = { Text(quality) }
+                    )
+                }
+            }
+        }
+
+        if (effectivePlatform == "YouTube") {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = playlistEnabled,
+                    onClick = { playlistEnabled = !playlistEnabled },
+                    label = { Text("Playlist") }
+                )
+            }
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -190,77 +232,103 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                         statusText = "Not enough free space (500 MB required)"
                         return@Button
                     }
+                    val urls = UrlNormalizer.extractUrls(raw).ifEmpty { listOf(raw) }
                     val processId = UUID.randomUUID().toString()
                     val modeToRun = selectedMode
+                    val qualityToRun = selectedQuality
+                    val playlistToRun = playlistEnabled && effectivePlatform == "YouTube"
                     currentProcessId = processId
                     isRunning = true
                     progress = 0f
-                    statusText = "Starting..."
+                    statusText = if (urls.size > 1) "[1/${urls.size}] Starting..." else "Starting..."
 
                     val job = scope.launch {
+                        var failed = 0
                         try {
-                            withContext(Dispatchers.IO) {
-                                val extracted = UrlNormalizer.extractUrls(raw).firstOrNull() ?: raw
-                                val normalized = UrlNormalizer.normalize(extracted)
-
-                                when (modeToRun) {
-                                    DownloadMode.WEBPAGE_COMPLETE -> {
-                                        withContext(Dispatchers.Main) {
-                                            if (currentProcessId == processId) statusText = "Saving complete webpage..."
-                                        }
-                                        WebPageArchiver.saveComplete(context, normalized)
-                                        withContext(Dispatchers.Main) {
-                                            if (currentProcessId == processId) {
-                                                progress = 1f
-                                                statusText = "Saved to Documents/MediaDownloader_WebPages"
+                            urls.forEachIndexed { index, rawUrl ->
+                                if (!isActive || currentProcessId != processId) return@launch
+                                val prefix = if (urls.size > 1) "[${index + 1}/${urls.size}] " else ""
+                                withContext(Dispatchers.Main) {
+                                    if (currentProcessId == processId) statusText = "${prefix}Starting..."
+                                }
+                                try {
+                                    withContext(Dispatchers.IO) {
+                                        val normalized = UrlNormalizer.normalize(rawUrl)
+                                        when (modeToRun) {
+                                            DownloadMode.WEBPAGE_COMPLETE -> {
+                                                withContext(Dispatchers.Main) {
+                                                    if (currentProcessId == processId) statusText = "${prefix}Saving complete webpage..."
+                                                }
+                                                WebPageArchiver.saveComplete(context, normalized)
+                                                withContext(Dispatchers.Main) {
+                                                    if (currentProcessId == processId) {
+                                                        progress = (index + 1f) / urls.size
+                                                        statusText = "${prefix}Saved to Documents/MediaDownloader_WebPages"
+                                                    }
+                                                }
                                             }
-                                        }
-                                    }
-                                    DownloadMode.WEBPAGE_HTML -> {
-                                        withContext(Dispatchers.Main) {
-                                            if (currentProcessId == processId) statusText = "Saving HTML..."
-                                        }
-                                        WebPageArchiver.saveHtmlOnly(context, normalized)
-                                        withContext(Dispatchers.Main) {
-                                            if (currentProcessId == processId) {
-                                                progress = 1f
-                                                statusText = "HTML saved to Documents/MediaDownloader_WebPages"
+                                            DownloadMode.WEBPAGE_HTML -> {
+                                                withContext(Dispatchers.Main) {
+                                                    if (currentProcessId == processId) statusText = "${prefix}Saving HTML..."
+                                                }
+                                                WebPageArchiver.saveHtmlOnly(context, normalized)
+                                                withContext(Dispatchers.Main) {
+                                                    if (currentProcessId == processId) {
+                                                        progress = (index + 1f) / urls.size
+                                                        statusText = "${prefix}HTML saved to Documents/MediaDownloader_WebPages"
+                                                    }
+                                                }
                                             }
-                                        }
-                                    }
-                                    else -> {
-                                        DownloadEngine.download(
-                                            context = context,
-                                            url = normalized,
-                                            mode = modeToRun,
-                                            processId = processId
-                                        ) { p, line ->
-                                            scope.launch(Dispatchers.Main) {
-                                                if (currentProcessId == processId) {
-                                                    progress = p
-                                                    statusText = line.take(80)
+                                            else -> {
+                                                DownloadEngine.download(
+                                                    context = context,
+                                                    url = normalized,
+                                                    mode = modeToRun,
+                                                    processId = processId,
+                                                    quality = qualityToRun,
+                                                    allowPlaylist = playlistToRun
+                                                ) { p, line ->
+                                                    scope.launch(Dispatchers.Main) {
+                                                        if (currentProcessId == processId) {
+                                                            progress = (index + p) / urls.size
+                                                            statusText = "$prefix${line.take(80)}"
+                                                        }
+                                                    }
+                                                }
+                                                withContext(Dispatchers.Main) {
+                                                    if (currentProcessId == processId) {
+                                                        progress = (index + 1f) / urls.size
+                                                        statusText = "${prefix}Download completed!"
+                                                    }
                                                 }
                                             }
                                         }
-                                        withContext(Dispatchers.Main) {
-                                            if (currentProcessId == processId) {
-                                                progress = 1f
-                                                statusText = "Download completed!"
-                                            }
-                                        }
+                                    }
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    if (!isActive || currentProcessId != processId) return@launch
+                                    failed++
+                                    val msg = e.message ?: "Unknown error"
+                                    errors = withContext(Dispatchers.IO) {
+                                        AppLogger.log("$rawUrl: $msg")
+                                        AppLogger.getLastErrors(5)
+                                    }
+                                    withContext(Dispatchers.Main) {
+                                        if (currentProcessId == processId) statusText = "${prefix}Error: $msg"
                                     }
                                 }
                             }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            if (currentProcessId == processId) {
-                                val msg = e.message ?: "Unknown error"
-                                errors = withContext(Dispatchers.IO) {
-                                    AppLogger.log(msg)
-                                    AppLogger.getLastErrors(5)
+                            withContext(Dispatchers.Main) {
+                                if (currentProcessId == processId) {
+                                    if (failed == 0) {
+                                        progress = 1f
+                                        if (urls.size > 1) statusText = "All ${urls.size} downloads completed!"
+                                    } else if (urls.size > 1) {
+                                        progress = 1f
+                                        statusText = "Finished with $failed error(s)"
+                                    }
                                 }
-                                statusText = "Error: $msg"
                             }
                         } finally {
                             if (currentProcessId == processId) {
