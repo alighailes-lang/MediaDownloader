@@ -2,6 +2,7 @@
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -33,7 +34,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
     var urlText by remember { mutableStateOf(initialUrl) }
     var selectedPlatform by remember { mutableStateOf("Auto") }
     var selectedMode by remember { mutableStateOf(DownloadMode.TIKTOK_BEST) }
-    var selectedQuality by remember { mutableStateOf("Best") }
+    var selectedQuality by remember { mutableStateOf("720p") }
     var playlistEnabled by remember { mutableStateOf(false) }
     var trimStart by remember { mutableStateOf("") }
     var trimEnd by remember { mutableStateOf("") }
@@ -52,17 +53,39 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
     var previewProcessId by remember { mutableStateOf<String?>(null) }
     var previewJob by remember { mutableStateOf<Job?>(null) }
     var settings by remember { mutableStateOf(AppSettings()) }
+    var settingsLoaded by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
+    var showLegal by remember { mutableStateOf(false) }
+    var showUpgrade by remember { mutableStateOf(false) }
+    var upgradeFeature by remember { mutableStateOf<Feature?>(null) }
+    var upgradeMessage by remember { mutableStateOf("") }
     var showHistory by remember { mutableStateOf(false) }
     var zippingEntryId by remember { mutableStateOf<String?>(null) }
     var deleteTarget by remember { mutableStateOf<HistoryEntry?>(null) }
     val uiState by DownloadState.state.collectAsState()
+    val isPro by ProManager.isPro.collectAsState()
+    val downloadsToday by ProManager.downloadsToday.collectAsState()
     val isRunning = uiState.isRunning
     val progress = uiState.progress
     val statusText = uiState.statusText
     val errors = uiState.errors
     val history = uiState.history
     val queue = uiState.queue
+
+    val showUpgradeDialog: (Feature?, String) -> Unit = { feature, message ->
+        upgradeFeature = feature
+        upgradeMessage = message
+        showUpgrade = true
+    }
+
+    val startDownloadRequest: (DownloadRequest) -> Unit = { request ->
+        val gate = ProManager.checkRequest(context, request, settings)
+        if (gate.allowed) {
+            DownloadService.start(context, request)
+        } else {
+            showUpgradeDialog(gate.feature, gate.message)
+        }
+    }
 
     val refreshCookies: () -> Unit = {
         scope.launch {
@@ -104,6 +127,11 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
         val raw = urlText.trim()
         if (raw.isBlank()) {
             previewStatus = "Enter a URL first"
+        } else if (!isPro && cookiesEnabled) {
+            showUpgradeDialog(
+                Feature.COOKIES,
+                "Cookies are a Pro feature. Upgrade to Pro to use saved cookies for previews."
+            )
         } else {
             val urls = UrlNormalizer.extractUrls(raw).ifEmpty { listOf(raw) }
             if (urls.size != 1) {
@@ -158,13 +186,20 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
     }
 
     LaunchedEffect(Unit) {
+        ProManager.initialize(context)
         val lastErrors = withContext(Dispatchers.IO) { AppLogger.getLastErrors(5) }
         if (!DownloadState.state.value.isRunning) {
             DownloadState.setErrors(lastErrors)
         }
         val savedHistory = withContext(Dispatchers.IO) { DownloadHistory.getAll(context) }
         DownloadState.setHistory(savedHistory)
-        settings = withContext(Dispatchers.IO) { AppSettings.load(context) }
+        val loaded = withContext(Dispatchers.IO) { AppSettings.load(context) }
+        val planSettings = loaded.forPlan(ProManager.isPro.value)
+        if (planSettings != loaded) {
+            withContext(Dispatchers.IO) { AppSettings.save(context, planSettings) }
+        }
+        settings = planSettings
+        settingsLoaded = true
         refreshCookies()
     }
 
@@ -259,6 +294,28 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
         selectedMode == DownloadMode.YOUTUBE_BEST ||
         selectedMode == DownloadMode.FACEBOOK_BEST
 
+    LaunchedEffect(isPro, settingsLoaded, modeOptions) {
+        if (!settingsLoaded || isPro) return@LaunchedEffect
+        val sanitized = settings.forPlan(false)
+        if (sanitized != settings) {
+            settings = sanitized
+            withContext(Dispatchers.IO) { AppSettings.save(context, sanitized) }
+        }
+        val safeMode = modeOptions.firstOrNull {
+            ProManager.featureForMode(it.second) == null
+        }?.second
+        if (safeMode != null && ProManager.featureForMode(selectedMode) != null) {
+            selectedMode = safeMode
+        }
+        if (ProManager.featureForQuality(selectedQuality) != null) {
+            selectedQuality = "720p"
+        }
+        playlistEnabled = false
+        trimStart = ""
+        trimEnd = ""
+        compressEnabled = false
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -267,10 +324,16 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text(
-            text = "Media Downloader",
-            style = MaterialTheme.typography.headlineMedium
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "Media Downloader",
+                style = MaterialTheme.typography.headlineMedium
+            )
+            if (isPro) ProBadge()
+        }
 
         OutlinedTextField(
             value = urlText,
@@ -321,13 +384,24 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
             OutlinedButton(onClick = { showSettings = true }) {
                 Text("Settings")
             }
-            OutlinedButton(onClick = { showCookiesDialog = true }) {
+            OutlinedButton(onClick = { showLegal = true }) {
+                Text("About")
+            }
+            OutlinedButton(
+                onClick = {
+                    if (!isPro && !cookiesEnabled) {
+                        showUpgradeDialog(Feature.COOKIES, "")
+                    } else {
+                        showCookiesDialog = true
+                    }
+                }
+            ) {
                 val suffix = when {
                     cookiesSize <= 0L -> ""
                     cookiesEnabled -> " (on)"
                     else -> " (off)"
                 }
-                Text("Cookies$suffix")
+                ProLabel("Cookies$suffix", !isPro)
             }
         }
 
@@ -403,10 +477,18 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             modeOptions.forEach { (label, mode) ->
+                val modeFeature = ProManager.featureForMode(mode)
+                val locked = modeFeature != null && !isPro
                 FilterChip(
                     selected = selectedMode == mode,
-                    onClick = { selectedMode = mode },
-                    label = { Text(label) }
+                    onClick = {
+                        if (locked) {
+                            showUpgradeDialog(modeFeature, "")
+                        } else {
+                            selectedMode = mode
+                        }
+                    },
+                    label = { ProLabel(label, locked) }
                 )
             }
         }
@@ -459,47 +541,94 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 listOf("Best", "1080p", "720p", "480p").forEach { quality ->
+                    val qualityFeature = ProManager.featureForQuality(quality)
+                    val locked = qualityFeature != null && !isPro
                     FilterChip(
                         selected = selectedQuality == quality,
-                        onClick = { selectedQuality = quality },
-                        label = { Text(quality) }
+                        onClick = {
+                            if (locked) {
+                                showUpgradeDialog(qualityFeature, "")
+                            } else {
+                                selectedQuality = quality
+                            }
+                        },
+                        label = { ProLabel(quality, locked) }
                     )
                 }
             }
-            Text(
-                text = "Trim (optional)",
-                style = MaterialTheme.typography.labelLarge
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "Trim (optional)",
+                    style = MaterialTheme.typography.labelLarge
+                )
+                if (!isPro) {
+                    ProBadge(
+                        modifier = Modifier.clickable {
+                            showUpgradeDialog(Feature.TRIM, "")
+                        }
+                    )
+                }
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                OutlinedTextField(
-                    value = trimStart,
-                    onValueChange = { trimStart = it },
-                    label = { Text("Start") },
-                    placeholder = { Text("00:00:10") },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f)
-                )
-                OutlinedTextField(
-                    value = trimEnd,
-                    onValueChange = { trimEnd = it },
-                    label = { Text("End") },
-                    placeholder = { Text("00:01:00") },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f)
-                )
+                Box(modifier = Modifier.weight(1f)) {
+                    OutlinedTextField(
+                        value = trimStart,
+                        onValueChange = { if (isPro) trimStart = it },
+                        label = { Text("Start") },
+                        placeholder = { Text("00:00:10") },
+                        singleLine = true,
+                        readOnly = !isPro,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (!isPro) {
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .clickable { showUpgradeDialog(Feature.TRIM, "") }
+                        )
+                    }
+                }
+                Box(modifier = Modifier.weight(1f)) {
+                    OutlinedTextField(
+                        value = trimEnd,
+                        onValueChange = { if (isPro) trimEnd = it },
+                        label = { Text("End") },
+                        placeholder = { Text("00:01:00") },
+                        singleLine = true,
+                        readOnly = !isPro,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (!isPro) {
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .clickable { showUpgradeDialog(Feature.TRIM, "") }
+                        )
+                    }
+                }
             }
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val compressLocked = !isPro
                 FilterChip(
-                    selected = compressEnabled,
-                    onClick = { compressEnabled = !compressEnabled },
-                    label = { Text("Compress") }
+                    selected = compressEnabled && isPro,
+                    onClick = {
+                        if (compressLocked) {
+                            showUpgradeDialog(Feature.COMPRESS, "")
+                        } else {
+                            compressEnabled = !compressEnabled
+                        }
+                    },
+                    label = { ProLabel("Compress", compressLocked) }
                 )
             }
         }
@@ -510,10 +639,17 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val playlistLocked = !isPro
                 FilterChip(
-                    selected = playlistEnabled,
-                    onClick = { playlistEnabled = !playlistEnabled },
-                    label = { Text("Playlist") }
+                    selected = playlistEnabled && isPro,
+                    onClick = {
+                        if (playlistLocked) {
+                            showUpgradeDialog(Feature.BATCH_QUEUE, "")
+                        } else {
+                            playlistEnabled = !playlistEnabled
+                        }
+                    },
+                    label = { ProLabel("Playlist", playlistLocked) }
                 )
             }
         }
@@ -561,9 +697,8 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                         return@Button
                     }
                     val urls = UrlNormalizer.extractUrls(raw).ifEmpty { listOf(raw) }
-                    DownloadService.start(
-                        context = context,
-                        request = DownloadRequest(
+                    startDownloadRequest(
+                        DownloadRequest(
                             urls = urls,
                             mode = selectedMode,
                             quality = selectedQuality,
@@ -593,6 +728,17 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                 Text("Cancel")
             }
         }
+
+        val remainingFreeDownloads = (ProManager.FREE_DAILY_LIMIT - downloadsToday).coerceAtLeast(0)
+        Text(
+            text = if (isPro) {
+                "Pro plan: unlimited downloads"
+            } else {
+                "Free plan: $remainingFreeDownloads of ${ProManager.FREE_DAILY_LIMIT} downloads left today"
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
 
         if (isRunning || progress > 0f) {
             LinearProgressIndicator(
@@ -839,9 +985,8 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                                             if (raw.isNotBlank()) {
                                                 val mode = DownloadMode.entries.firstOrNull { it.name == entry.mode }
                                                     ?: selectedMode
-                                                DownloadService.start(
-                                                    context = context,
-                                                    request = DownloadRequest(
+                                                startDownloadRequest(
+                                                    DownloadRequest(
                                                         urls = listOf(raw),
                                                         mode = mode,
                                                         quality = selectedQuality,
@@ -890,7 +1035,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "Paste cookies.txt content or import a .txt file. Used for downloads and previews only when enabled.",
+                        text = "Paste cookies.txt content or import a .txt file. Used for downloads and previews only when enabled. Cookies are a Pro feature.",
                         style = MaterialTheme.typography.bodySmall
                     )
                     Text(
@@ -902,14 +1047,24 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    OutlinedTextField(
-                        value = cookiesText,
-                        onValueChange = { cookiesText = it },
-                        label = { Text("cookies.txt content") },
-                        modifier = Modifier.fillMaxWidth(),
-                        minLines = 4,
-                        maxLines = 8
-                    )
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        OutlinedTextField(
+                            value = cookiesText,
+                            onValueChange = { if (isPro) cookiesText = it },
+                            label = { ProLabel("cookies.txt content", !isPro) },
+                            readOnly = !isPro,
+                            modifier = Modifier.fillMaxWidth(),
+                            minLines = 4,
+                            maxLines = 8
+                        )
+                        if (!isPro) {
+                            Box(
+                                modifier = Modifier
+                                    .matchParentSize()
+                                    .clickable { showUpgradeDialog(Feature.COOKIES, "") }
+                            )
+                        }
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
@@ -922,14 +1077,18 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                         Switch(
                             checked = cookiesEnabled,
                             onCheckedChange = { checked ->
-                                scope.launch {
-                                    withContext(Dispatchers.IO) {
-                                        CookiesManager.setEnabled(context, checked)
+                                if (!isPro && checked) {
+                                    showUpgradeDialog(Feature.COOKIES, "")
+                                } else {
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) {
+                                            CookiesManager.setEnabled(context, checked)
+                                        }
+                                        refreshCookies()
                                     }
-                                    refreshCookies()
                                 }
                             },
-                            enabled = cookiesSize > 0L
+                            enabled = cookiesSize > 0L && (isPro || cookiesEnabled)
                         )
                     }
                     if (cookiesMessage.isNotBlank()) {
@@ -945,21 +1104,25 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                 Row {
                     TextButton(
                         onClick = {
-                            val content = cookiesText
-                            scope.launch {
-                                try {
-                                    withContext(Dispatchers.IO) {
-                                        CookiesManager.save(context, content)
+                            if (!isPro) {
+                                showUpgradeDialog(Feature.COOKIES, "")
+                            } else {
+                                val content = cookiesText
+                                scope.launch {
+                                    try {
+                                        withContext(Dispatchers.IO) {
+                                            CookiesManager.save(context, content)
+                                        }
+                                        cookiesText = ""
+                                        cookiesMessage = "Cookies saved"
+                                        refreshCookies()
+                                    } catch (e: Exception) {
+                                        cookiesMessage = "Save failed: ${e.message ?: "unknown error"}"
                                     }
-                                    cookiesText = ""
-                                    cookiesMessage = "Cookies saved"
-                                    refreshCookies()
-                                } catch (e: Exception) {
-                                    cookiesMessage = "Save failed: ${e.message ?: "unknown error"}"
                                 }
                             }
                         },
-                        enabled = cookiesText.isNotBlank()
+                        enabled = !isPro || cookiesText.isNotBlank()
                     ) {
                         Text("Save")
                     }
@@ -972,7 +1135,11 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                 Row {
                     TextButton(
                         onClick = {
-                            cookiesImporter.launch(arrayOf("text/plain", "*/*"))
+                            if (!isPro) {
+                                showUpgradeDialog(Feature.COOKIES, "")
+                            } else {
+                                cookiesImporter.launch(arrayOf("text/plain", "*/*"))
+                            }
                         }
                     ) {
                         Text("Import .txt")
@@ -1024,10 +1191,31 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
         )
     }
 
+    if (showLegal) {
+        LegalInfoDialog(onDismiss = { showLegal = false })
+    }
+
+    if (showUpgrade) {
+        UpgradeDialog(
+            feature = upgradeFeature,
+            message = upgradeMessage,
+            onDismiss = {
+                showUpgrade = false
+                upgradeFeature = null
+                upgradeMessage = ""
+            }
+        )
+    }
+
     if (showSettings) {
         SettingsDialog(
             initial = settings,
             isRunning = isRunning,
+            isPro = isPro,
+            onRequestUpgrade = { feature ->
+                showSettings = false
+                showUpgradeDialog(feature, "")
+            },
             onDismiss = { showSettings = false },
             onSave = { updated ->
                 settings = updated

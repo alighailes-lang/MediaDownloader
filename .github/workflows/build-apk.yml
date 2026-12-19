@@ -4,11 +4,17 @@ on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      version_name:
+        description: 'Commercial versionName'
+        required: false
+        default: '1.0.0'
 
 jobs:
   build:
     runs-on: ubuntu-latest
     env:
+      COMMERCIAL_VERSION_NAME: ${{ github.event.inputs.version_name || '1.0.0' }}
       KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
       KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
       KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
@@ -26,30 +32,34 @@ jobs:
 
       - name: Decode Keystore
         run: |
+          set -euo pipefail
           if [ -n "$KEYSTORE_BASE64" ]; then
             echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            chmod 600 "$RUNNER_TEMP/release.jks"
             echo "KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
           fi
 
       - name: Make gradlew executable
         run: chmod +x ./gradlew
 
-      - name: Build debug APK
-        run: ./gradlew assembleDebug
+      - name: Build commercial debug APK
+        run: ./gradlew assembleCommercialDebug
 
-      - name: Build release APK
+      - name: Build commercial release APK
         if: env.KEYSTORE_PATH != ''
-        run: ./gradlew assembleRelease
+        run: ./gradlew assembleCommercialRelease
 
-      - name: Upload debug APK
+      - name: Upload debug APKs
         uses: actions/upload-artifact@v4
         with:
-          name: app-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: app-commercial-debug
+          path: app/build/outputs/apk/commercial/debug/*.apk
+          if-no-files-found: error
 
-      - name: Upload release APK
+      - name: Upload release APKs
         if: env.KEYSTORE_PATH != ''
         uses: actions/upload-artifact@v4
         with:
-          name: app-release
-          path: app/build/outputs/apk/release/app-release.apk
+          name: app-commercial-release
+          path: app/build/outputs/apk/commercial/release/*.apk
+          if-no-files-found: error

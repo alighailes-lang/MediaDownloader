@@ -90,6 +90,7 @@ class DownloadService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        ProManager.initialize(this)
         createChannel()
     }
 
@@ -200,6 +201,16 @@ class DownloadService : Service() {
         }
     }
 
+    private fun completeItem(batchId: String, itemId: String, countDownload: Boolean = true) {
+        if (activeBatchId != batchId) return
+        val current = DownloadState.state.value.queue.firstOrNull { it.id == itemId }
+        if (current?.status != QueueItem.STATUS_RUNNING) return
+        finishQueueItem(itemId, QueueItem.STATUS_COMPLETED)
+        if (countDownload) {
+            ProManager.recordSuccessfulDownload(this)
+        }
+    }
+
     private fun parseExcludePaths(raw: String): List<String> {
         return raw.split(',')
             .map { it.trim() }
@@ -244,6 +255,18 @@ class DownloadService : Service() {
                 it.copy(
                     isRunning = false,
                     statusText = "Not enough free space (150 MB required)"
+                )
+            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
+        val gate = ProManager.checkRequest(this, request, settings)
+        if (!gate.allowed) {
+            DownloadState.update {
+                it.copy(
+                    isRunning = false,
+                    statusText = gate.message
                 )
             }
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -375,7 +398,7 @@ class DownloadService : Service() {
                                     history = updatedHistory
                                 )
                             }
-                            finishQueueItem(item.id, QueueItem.STATUS_COMPLETED)
+                            completeItem(batchId, item.id)
                             updateNotification(force = true)
                         }
                     }
@@ -404,7 +427,7 @@ class DownloadService : Service() {
                                     history = updatedHistory
                                 )
                             }
-                            finishQueueItem(item.id, QueueItem.STATUS_COMPLETED)
+                            completeItem(batchId, item.id)
                             updateNotification(force = true)
                         }
                     }
@@ -473,7 +496,7 @@ class DownloadService : Service() {
                                     history = updatedHistory
                                 )
                             }
-                            finishQueueItem(item.id, QueueItem.STATUS_COMPLETED)
+                            completeItem(batchId, item.id)
                             updateNotification(force = true)
                         }
                     }
@@ -566,7 +589,11 @@ class DownloadService : Service() {
                                     history = updatedHistory ?: state.history
                                 )
                             }
-                            finishQueueItem(item.id, QueueItem.STATUS_COMPLETED)
+                            completeItem(
+                                batchId = batchId,
+                                itemId = item.id,
+                                countDownload = result.outputs.isNotEmpty()
+                            )
                             updateNotification(force = true)
                         }
                     }
@@ -583,9 +610,12 @@ class DownloadService : Service() {
                 .firstOrNull { it.id == item.id }
                 ?.status == QueueItem.STATUS_CANCELLED
             if (cancelled) return
-            val msg = e.message ?: "Unknown error"
+            val msg = LogSanitizer.sanitize(e.message ?: "Unknown error", includeUrls = true)
             val latestErrors = withContext(Dispatchers.IO) {
-                AppLogger.log("${item.url}: $msg")
+                AppLogger.log(
+                    "${LogSanitizer.sanitizeUrl(item.url)}: " +
+                        LogSanitizer.sanitize(msg, includeUrls = true)
+                )
                 val failedEntry = HistoryEntry(
                     id = UUID.randomUUID().toString(),
                     url = item.url,

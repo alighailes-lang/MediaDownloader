@@ -4,9 +4,28 @@
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val keystorePath: String? = System.getenv("KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
-val releaseKeystoreFile = keystorePath?.let { file(it) }?.takeIf { it.exists() }
-val hasReleaseSigning = releaseKeystoreFile != null
+val commercialVersionName: String =
+    providers.gradleProperty("commercialVersionName").orNull?.takeIf { it.isNotBlank() }
+        ?: providers.environmentVariable("COMMERCIAL_VERSION_NAME").orNull?.takeIf { it.isNotBlank() }
+        ?: "1.0.0"
+val commercialVersionCode = 17
+
+val keystorePath: String? = providers.environmentVariable("KEYSTORE_PATH").orNull
+    ?.takeIf { it.isNotBlank() }
+val releaseKeystoreFile = keystorePath?.let { file(it) }
+val hasReleaseSigning = releaseKeystoreFile?.exists() == true
+if (!keystorePath.isNullOrBlank() && !hasReleaseSigning) {
+    throw GradleException("KEYSTORE_PATH is set but does not point to an existing keystore file")
+}
+if (hasReleaseSigning) {
+    val missingSigningVars = listOf("KEYSTORE_PASSWORD", "KEY_ALIAS", "KEY_PASSWORD")
+        .filter { providers.environmentVariable(it).orNull.isNullOrBlank() }
+    if (missingSigningVars.isNotEmpty()) {
+        throw GradleException(
+            "Missing signing environment variables: ${missingSigningVars.joinToString(", ")}"
+        )
+    }
+}
 
 android {
     namespace = "com.mediadownloader"
@@ -16,11 +35,21 @@ android {
         applicationId = "com.mediadownloader"
         minSdk = 24
         targetSdk = 35
-        versionCode = 15
-        versionName = "1.0"
+        versionCode = commercialVersionCode
+        versionName = commercialVersionName
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
+    }
+
+    flavorDimensions += "distribution"
+
+    productFlavors {
+        create("commercial") {
+            dimension = "distribution"
+            versionCode = commercialVersionCode
+            versionName = commercialVersionName
         }
     }
 
@@ -28,9 +57,9 @@ android {
         if (hasReleaseSigning) {
             create("release") {
                 releaseKeystoreFile?.let { storeFile = it }
-                storePassword = System.getenv("KEYSTORE_PASSWORD")
-                keyAlias = System.getenv("KEY_ALIAS")
-                keyPassword = System.getenv("KEY_PASSWORD")
+                storePassword = providers.environmentVariable("KEYSTORE_PASSWORD").orNull
+                keyAlias = providers.environmentVariable("KEY_ALIAS").orNull
+                keyPassword = providers.environmentVariable("KEY_PASSWORD").orNull
             }
         }
     }
@@ -74,6 +103,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     packaging {

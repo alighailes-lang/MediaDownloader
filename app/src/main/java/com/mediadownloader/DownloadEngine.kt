@@ -487,6 +487,7 @@ object DownloadEngine {
         }
         val tempDir = getTempDir(context, processId)
         val isTikTok = url.contains("tiktok.com", ignoreCase = true)
+        val safeLogUrl = LogSanitizer.sanitizeUrl(url)
 
         fun buildRequest(useAria2c: Boolean, fallbackM3u8: Boolean): YoutubeDLRequest {
             val req = YoutubeDLRequest(url)
@@ -533,20 +534,20 @@ object DownloadEngine {
 
         try {
             YoutubeDL.getInstance().execute(buildRequest(useAria2c = !isTikTok, fallbackM3u8 = false), processId) { progress, _, line ->
-                onProgress(downloadProgress(progress), line)
+                onProgress(downloadProgress(progress), LogSanitizer.sanitize(line, includeUrls = true))
             }
         } catch (e: YoutubeDL.CanceledException) {
             throw e
         } catch (e: Exception) {
             val msg = e.message.orEmpty()
-            AppLogger.log("Primary download failed: $msg")
+            AppLogger.log("Primary download failed: ${LogSanitizer.sanitize(msg, includeUrls = true)}")
             if (goneRegex.containsMatchIn(msg)) {
                 YoutubeDL.getInstance().execute(buildRequest(useAria2c = false, fallbackM3u8 = true), processId) { progress, _, line ->
-                    onProgress(downloadProgress(progress), line)
+                    onProgress(downloadProgress(progress), LogSanitizer.sanitize(line, includeUrls = true))
                 }
             } else if (!isTikTok) {
                 YoutubeDL.getInstance().execute(buildRequest(useAria2c = false, fallbackM3u8 = false), processId) { progress, _, line ->
-                    onProgress(downloadProgress(progress), line)
+                    onProgress(downloadProgress(progress), LogSanitizer.sanitize(line, includeUrls = true))
                 }
             } else {
                 throw e
@@ -605,7 +606,7 @@ object DownloadEngine {
                     }
                     if (result.outputs.isEmpty()) {
                         val reason = result.summary()
-                        AppLogger.log("$url: $reason")
+                        AppLogger.log("$safeLogUrl: ${LogSanitizer.sanitize(reason, includeUrls = true)}")
                         throw IllegalStateException(reason)
                     }
                     result.outputs.forEach { uri -> outputs.add(describeSavedUri(context, uri)) }
@@ -617,7 +618,7 @@ object DownloadEngine {
                             result.summary()
                         }
                         warnings.add(warning)
-                        AppLogger.log("$url: $warning")
+                        AppLogger.log("$safeLogUrl: ${LogSanitizer.sanitize(warning, includeUrls = true)}")
                     }
                 }
                 val doneMessage = if (warnings.isNotEmpty()) {

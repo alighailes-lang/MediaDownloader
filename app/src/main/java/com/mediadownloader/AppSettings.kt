@@ -14,6 +14,14 @@ data class AppSettings(
     val embedAudioMetadata: Boolean = false,
     val crawlExcludePaths: String = ""
 ) {
+    fun forPlan(isPro: Boolean): AppSettings {
+        if (isPro) return this
+        return copy(
+            concurrentDownloads = 1,
+            downloadSubtitles = false
+        )
+    }
+
     companion object {
         private const val PREFS = "app_settings"
         private const val KEY_WIFI_ONLY = "wifi_only"

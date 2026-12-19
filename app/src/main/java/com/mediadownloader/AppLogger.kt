@@ -1,25 +1,94 @@
 ﻿package com.mediadownloader
 
 import java.io.File
+import java.net.URI
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+object LogSanitizer {
+    private val urlRegex = Regex("""(?i)https?://[^\s<>"']+""")
+    private val jsonHeaderRegex = Regex(
+        """(?i)("(?:cookie|set-cookie|authorization|proxy-authorization)"\s*:\s*")([^"]*)(")"""
+    )
+    private val headerRegex = Regex(
+        """(?i)\b(cookie|set-cookie|authorization|proxy-authorization)\s*[:=]\s*[^\r\n]+"""
+    )
+    private val cookieOptionRegex = Regex("""(?i)(--cookies(?:-from-browser)?(?:\s+|=))\S+""")
+    private val jsonSecretRegex = Regex(
+        """(?i)("(?:access_token|refresh_token|id_token|token|api_key|apikey|password|passwd|secret|signature|sig|auth)"\s*:\s*")([^"]*)(")"""
+    )
+    private val keyValueSecretRegex = Regex(
+        """(?i)\b(access_token|refresh_token|id_token|api_key|apikey|password|passwd|secret|signature|sig|token|auth)=([^&\s,;]+)"""
+    )
+    private val authSchemeRegex = Regex("""(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+""")
+
+    fun sanitize(message: String, includeUrls: Boolean = false): String {
+        var out = message
+        out = jsonHeaderRegex.replace(out, "$1[redacted]$3")
+        out = headerRegex.replace(out, "$1: [redacted]")
+        out = cookieOptionRegex.replace(out, "$1[redacted]")
+        out = jsonSecretRegex.replace(out, "$1[redacted]$3")
+        out = keyValueSecretRegex.replace(out, "$1=[redacted]")
+        out = authSchemeRegex.replace(out, "$1 [redacted]")
+        out = if (includeUrls) {
+            urlRegex.replace(out) { match -> sanitizeUrl(match.value) }
+        } else {
+            urlRegex.replace(out, "[redacted-url]")
+        }
+        return out
+    }
+
+    fun sanitizeUrl(rawUrl: String): String {
+        val trimmed = rawUrl.trim().trimEnd('.', ',', ')', ']', ';')
+        if (trimmed.isEmpty()) return "[redacted-url]"
+        return try {
+            val uri = URI(trimmed)
+            val scheme = uri.scheme?.lowercase(Locale.US) ?: return "[redacted-url]"
+            if (scheme != "http" && scheme != "https") return "[redacted-url]"
+            val host = uri.host?.takeIf { it.isNotBlank() } ?: return "[redacted-url]"
+            val port = if (uri.port >= 0) ":${uri.port}" else ""
+            val path = uri.rawPath.orEmpty()
+            "$scheme://$host$port$path"
+        } catch (_: Exception) {
+            "[redacted-url]"
+        }
+    }
+}
 
 object AppLogger {
     private var logFile: File? = null
     private val memoryLogs = mutableListOf<String>()
     private val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
 
+    @Synchronized
     fun init(filesDir: File) {
-        logFile = File(filesDir, "errors.log")
+        val file = File(filesDir, "errors.log")
+        logFile = file
+        val sanitizedMemory = memoryLogs.map { LogSanitizer.sanitize(it, includeUrls = true) }
+        memoryLogs.clear()
+        memoryLogs.addAll(sanitizedMemory)
+        try {
+            if (file.exists()) {
+                val raw = file.readText(Charsets.UTF_8)
+                val cleaned = raw.lines()
+                    .filter { it.isNotBlank() }
+                    .map { LogSanitizer.sanitize(it, includeUrls = true) }
+                    .joinToString("\n")
+                    .let { if (it.isEmpty()) "" else "$it\n" }
+                if (cleaned != raw) file.writeText(cleaned, Charsets.UTF_8)
+            }
+        } catch (_: Exception) {
+        }
     }
 
     @Synchronized
     fun log(message: String) {
-        val entry = "[${fmt.format(Date())}] $message"
+        val sanitized = LogSanitizer.sanitize(message, includeUrls = true)
+        val entry = "[${fmt.format(Date())}] $sanitized"
         memoryLogs.add(entry)
         try {
-            logFile?.appendText("$entry\n")
+            logFile?.appendText("$entry\n", Charsets.UTF_8)
         } catch (_: Exception) {
         }
     }
@@ -27,19 +96,23 @@ object AppLogger {
     @Synchronized
     fun getLastErrors(limit: Int = 5): List<String> {
         val fileLines = try {
-            logFile?.takeIf { it.exists() }?.readLines()?.filter { it.isNotBlank() }.orEmpty()
+            logFile?.takeIf { it.exists() }?.readLines(Charsets.UTF_8)
+                ?.filter { it.isNotBlank() }
+                .orEmpty()
         } catch (_: Exception) {
             emptyList()
         }
         val source = if (fileLines.isNotEmpty()) fileLines else memoryLogs
-        return source.takeLast(limit).reversed()
+        return source.takeLast(limit.coerceAtLeast(0))
+            .map { LogSanitizer.sanitize(it, includeUrls = true) }
+            .reversed()
     }
 
     @Synchronized
     fun clear() {
         memoryLogs.clear()
         try {
-            logFile?.writeText("")
+            logFile?.writeText("", Charsets.UTF_8)
         } catch (_: Exception) {
         }
     }

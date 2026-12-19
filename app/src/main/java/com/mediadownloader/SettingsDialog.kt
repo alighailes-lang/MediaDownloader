@@ -1,6 +1,8 @@
 package com.mediadownloader
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -37,6 +39,8 @@ import java.util.Locale
 fun SettingsDialog(
     initial: AppSettings,
     isRunning: Boolean,
+    isPro: Boolean,
+    onRequestUpgrade: (Feature) -> Unit,
     onDismiss: () -> Unit,
     onSave: (AppSettings) -> Unit
 ) {
@@ -69,6 +73,17 @@ fun SettingsDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
+                        text = "Plan: ${if (isPro) "Pro" else "Free"}",
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    if (isPro) ProBadge()
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
                         text = "Wi-Fi only",
                         modifier = Modifier.weight(1f),
                         style = MaterialTheme.typography.bodyMedium
@@ -92,11 +107,19 @@ fun SettingsDialog(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    val selectedConcurrency = if (isPro) concurrentDownloads else 1
                     listOf(1, 2, 3).forEach { count ->
+                        val locked = count > 1 && !isPro
                         FilterChip(
-                            selected = concurrentDownloads == count,
-                            onClick = { concurrentDownloads = count },
-                            label = { Text("$count") }
+                            selected = selectedConcurrency == count,
+                            onClick = {
+                                if (locked) {
+                                    onRequestUpgrade(Feature.CONCURRENT_DOWNLOADS)
+                                } else {
+                                    concurrentDownloads = count
+                                }
+                            },
+                            label = { ProLabel("$count", locked) }
                         )
                     }
                 }
@@ -110,18 +133,26 @@ fun SettingsDialog(
                         modifier = Modifier.weight(1f),
                         style = MaterialTheme.typography.bodyMedium
                     )
+                    if (!isPro) ProBadge()
                     Switch(
-                        checked = downloadSubtitles,
-                        onCheckedChange = { downloadSubtitles = it }
+                        checked = downloadSubtitles && isPro,
+                        onCheckedChange = {
+                            if (isPro) {
+                                downloadSubtitles = it
+                            } else {
+                                onRequestUpgrade(Feature.SUBTITLES)
+                            }
+                        }
                     )
                 }
                 OutlinedTextField(
                     value = subtitleLangs,
-                    onValueChange = { subtitleLangs = it },
+                    onValueChange = { if (isPro) subtitleLangs = it },
                     label = { Text("Subtitle languages") },
                     placeholder = { Text("ar,en") },
                     singleLine = true,
-                    enabled = downloadSubtitles,
+                    readOnly = !isPro,
+                    enabled = downloadSubtitles && isPro,
                     modifier = Modifier.fillMaxWidth()
                 )
 
@@ -140,15 +171,48 @@ fun SettingsDialog(
                     )
                 }
 
-                OutlinedTextField(
-                    value = crawlExcludePaths,
-                    onValueChange = { crawlExcludePaths = it },
-                    label = { Text("Crawl exclude paths") },
-                    placeholder = { Text("/login,/ads") },
-                    singleLine = false,
-                    maxLines = 2,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    OutlinedTextField(
+                        value = crawlExcludePaths,
+                        onValueChange = { if (isPro) crawlExcludePaths = it },
+                        label = { ProLabel("Crawl exclude paths", !isPro) },
+                        placeholder = { Text("/login,/ads") },
+                        singleLine = false,
+                        maxLines = 2,
+                        readOnly = !isPro,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (!isPro) {
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .clickable { onRequestUpgrade(Feature.WEBPAGE_CRAWL) }
+                        )
+                    }
+                }
+
+                if (BuildConfig.DEBUG) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Pro mode (debug)",
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            Text(
+                                text = "Debug builds only",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = isPro,
+                            onCheckedChange = { ProManager.setPro(context, it) }
+                        )
+                    }
+                }
 
                 Text(
                     text = "Free storage: ${formatBytes(freeSpace)}",
@@ -191,8 +255,12 @@ fun SettingsDialog(
                         AppSettings(
                             wifiOnly = wifiOnly,
                             autoPreview = autoPreview,
-                            concurrentDownloads = concurrentDownloads.coerceIn(1, 3),
-                            downloadSubtitles = downloadSubtitles,
+                            concurrentDownloads = if (isPro) {
+                                concurrentDownloads.coerceIn(1, 3)
+                            } else {
+                                1
+                            },
+                            downloadSubtitles = isPro && downloadSubtitles,
                             subtitleLangs = subtitleLangs.trim().ifBlank { "ar,en" },
                             embedAudioMetadata = embedAudioMetadata,
                             crawlExcludePaths = crawlExcludePaths.trim()
