@@ -4,6 +4,10 @@
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val keystorePath: String? = System.getenv("KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+val releaseKeystoreFile = keystorePath?.let { file(it) }?.takeIf { it.exists() }
+val hasReleaseSigning = releaseKeystoreFile != null
+
 android {
     namespace = "com.mediadownloader"
     compileSdk = 35
@@ -12,7 +16,7 @@ android {
         applicationId = "com.mediadownloader"
         minSdk = 24
         targetSdk = 35
-        versionCode = 6
+        versionCode = 7
         versionName = "1.0"
 
         ndk {
@@ -20,9 +24,28 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                releaseKeystoreFile?.let { storeFile = it }
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS")
+                keyPassword = System.getenv("KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+        }
         release {
             isMinifyEnabled = false
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 

@@ -46,7 +46,7 @@ object UrlNormalizer {
         val shortiesMatch = shortiesRegex.find(url)
         if (shortiesMatch != null) {
             val id = shortiesMatch.groupValues[1]
-            url = "https://www.pornhub.com/view_video.php?viewkey="
+            url = "https://www.pornhub.com/view_video.php?viewkey=$id"
         }
         val lower = url.lowercase(Locale.US)
         if (lower.contains("vt.tiktok.com") || lower.contains("vm.tiktok.com") || lower.contains("fb.watch")) {
@@ -56,28 +56,31 @@ object UrlNormalizer {
     }
 
     fun resolveRedirect(url: String): String {
-        return try {
+        val headResult = try {
             val request = Request.Builder()
                 .url(url)
                 .header("User-Agent", MOBILE_USER_AGENT)
                 .head()
                 .build()
             client.newCall(request).execute().use { response ->
+                if (response.isSuccessful) response.request.url.toString() else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+        if (headResult != null) return headResult
+
+        return try {
+            val getRequest = Request.Builder()
+                .url(url)
+                .header("User-Agent", MOBILE_USER_AGENT)
+                .get()
+                .build()
+            client.newCall(getRequest).execute().use { response ->
                 response.request.url.toString()
             }
         } catch (_: Exception) {
-            try {
-                val getRequest = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", MOBILE_USER_AGENT)
-                    .get()
-                    .build()
-                client.newCall(getRequest).execute().use { response ->
-                    response.request.url.toString()
-                }
-            } catch (_: Exception) {
-                url
-            }
+            url
         }
     }
 

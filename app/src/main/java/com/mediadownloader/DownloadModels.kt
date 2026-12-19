@@ -41,7 +41,7 @@ object StorageHelper {
             val stat = StatFs(dir.absolutePath)
             stat.availableBytes >= MIN_FREE_BYTES
         } catch (_: Exception) {
-            true
+            false
         }
     }
 
@@ -65,9 +65,9 @@ object StorageHelper {
     fun nextSequentialFile(dir: File, prefix: String = "video", ext: String = "mp4"): File {
         if (!dir.exists()) dir.mkdirs()
         var index = 1
-        while (File(dir, "_.").exists()) {
+        while (File(dir, "${prefix}_$index.$ext").exists()) {
             index++
         }
-        return File(dir, "_.")
+        return File(dir, "${prefix}_$index.$ext")
     }
 }

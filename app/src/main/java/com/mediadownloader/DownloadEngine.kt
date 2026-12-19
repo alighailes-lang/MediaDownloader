@@ -12,18 +12,18 @@ import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.io.File
 
 object DownloadEngine {
+    @Volatile
     private var initialized = false
 
+    private val goneRegex = Regex("""\b410\b""")
+
+    @Synchronized
     fun init(context: Context) {
         if (initialized) return
-        try {
-            YoutubeDL.getInstance().init(context.applicationContext)
-            FFmpeg.getInstance().init(context.applicationContext)
-            Aria2c.getInstance().init(context.applicationContext)
-            initialized = true
-        } catch (e: Exception) {
-            AppLogger.log("Init error: ${e.message}")
-        }
+        YoutubeDL.getInstance().init(context.applicationContext)
+        FFmpeg.getInstance().init(context.applicationContext)
+        Aria2c.getInstance().init(context.applicationContext)
+        initialized = true
     }
 
     private fun getTempDir(context: Context, processId: String): File {
@@ -66,12 +66,19 @@ object DownloadEngine {
             }
             val uri = context.contentResolver.insert(collection, values)
                 ?: throw IllegalStateException("Failed to create MediaStore entry")
-            context.contentResolver.openOutputStream(uri)?.use { out ->
-                file.inputStream().use { input -> input.copyTo(out) }
+            try {
+                val out = context.contentResolver.openOutputStream(uri)
+                    ?: throw IllegalStateException("Failed to open output stream")
+                out.use { output ->
+                    file.inputStream().use { input -> input.copyTo(output) }
+                }
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                context.contentResolver.update(uri, values, null, null)
+            } catch (e: Exception) {
+                context.contentResolver.delete(uri, null, null)
+                throw e
             }
-            values.clear()
-            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-            context.contentResolver.update(uri, values, null, null)
         } else {
             val base = Environment.getExternalStoragePublicDirectory(
                 if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
@@ -101,10 +108,15 @@ object DownloadEngine {
             req.addOption("-o", "%(title).60s.%(ext)s")
             req.addOption("--no-mtime")
             req.addOption("--restrict-filenames")
+            req.addOption("--no-playlist")
             if (mode == DownloadMode.YOUTUBE_MP3) {
                 req.addOption("-x")
                 req.addOption("--audio-format", "mp3")
-            } else if (fallbackM3u8) {
+            } else if (mode == DownloadMode.YOUTUBE_M4A) {
+                req.addOption("-x")
+                req.addOption("--audio-format", "m4a")
+            }
+            if (fallbackM3u8) {
                 req.addOption("-f", "b[protocol^=m3u8]/best")
             }
             if (useAria2c && !isTikTok) {
@@ -115,36 +127,50 @@ object DownloadEngine {
         }
 
         try {
-            try {
-                YoutubeDL.getInstance().execute(buildRequest(useAria2c = !isTikTok, fallbackM3u8 = false), processId) { progress, _, line ->
+            YoutubeDL.getInstance().execute(buildRequest(useAria2c = !isTikTok, fallbackM3u8 = false), processId) { progress, _, line ->
+                onProgress((progress / 100f).coerceIn(0f, 1f), line)
+            }
+        } catch (e: YoutubeDL.CanceledException) {
+            throw e
+        } catch (e: Exception) {
+            val msg = e.message.orEmpty()
+            AppLogger.log("Primary download failed: $msg")
+            if (goneRegex.containsMatchIn(msg)) {
+                YoutubeDL.getInstance().execute(buildRequest(useAria2c = false, fallbackM3u8 = true), processId) { progress, _, line ->
                     onProgress((progress / 100f).coerceIn(0f, 1f), line)
                 }
-            } catch (e: Exception) {
-                val msg = e.message.orEmpty()
-                AppLogger.log("Primary download failed: $msg")
-                if (msg.contains("410") || msg.contains("Gone", ignoreCase = true)) {
-                    YoutubeDL.getInstance().execute(buildRequest(useAria2c = false, fallbackM3u8 = true), processId) { progress, _, line ->
-                        onProgress((progress / 100f).coerceIn(0f, 1f), line)
-                    }
-                } else if (!isTikTok) {
-                    YoutubeDL.getInstance().execute(buildRequest(useAria2c = false, fallbackM3u8 = false), processId) { progress, _, line ->
-                        onProgress((progress / 100f).coerceIn(0f, 1f), line)
-                    }
-                } else {
-                    throw e
+            } else if (!isTikTok) {
+                YoutubeDL.getInstance().execute(buildRequest(useAria2c = false, fallbackM3u8 = false), processId) { progress, _, line ->
+                    onProgress((progress / 100f).coerceIn(0f, 1f), line)
                 }
+            } else {
+                throw e
             }
+        }
 
-            val downloaded = tempDir.listFiles()?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".tmp") }.orEmpty()
-            if (downloaded.isEmpty()) {
-                throw IllegalStateException("No output file was created")
+        val downloaded = tempDir.listFiles()?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".tmp") }.orEmpty()
+        if (downloaded.isEmpty()) {
+            throw IllegalStateException("No output file was created")
+        }
+        if (mode == DownloadMode.TIKTOK_SPLIT) {
+            val splitter = VideoSplitter()
+            var totalParts = 0
+            downloaded.forEach { file ->
+                val parts = splitter.splitVideo(context, file) { message ->
+                    onProgress(0.99f, message)
+                }
+                if (parts.isEmpty()) {
+                    throw IllegalStateException("Video splitting produced no output")
+                }
+                totalParts += parts.size
             }
+            onProgress(1f, "Split video into $totalParts part(s)")
+        } else {
             downloaded.forEach { file ->
                 saveToGallery(context, file, mode)
             }
-        } finally {
-            tempDir.deleteRecursively()
         }
+        tempDir.deleteRecursively()
     }
 
     fun cancel(processId: String) {
