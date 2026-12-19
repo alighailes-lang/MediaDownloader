@@ -30,6 +30,9 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
     var selectedMode by remember { mutableStateOf(DownloadMode.TIKTOK_BEST) }
     var selectedQuality by remember { mutableStateOf("Best") }
     var playlistEnabled by remember { mutableStateOf(false) }
+    var trimStart by remember { mutableStateOf("") }
+    var trimEnd by remember { mutableStateOf("") }
+    var compressEnabled by remember { mutableStateOf(false) }
     var isRunning by remember { mutableStateOf(false) }
     var progress by remember { mutableFloatStateOf(0f) }
     var statusText by remember { mutableStateOf("Ready") }
@@ -51,7 +54,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
             Platform.TIKTOK -> "TikTok"
             Platform.FACEBOOK -> "Facebook"
             Platform.YOUTUBE -> "YouTube"
-            else -> "YouTube"
+            else -> "Generic"
         }
     }
 
@@ -59,22 +62,26 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
         when (effectivePlatform) {
             "TikTok" -> listOf(
                 "Best Video" to DownloadMode.TIKTOK_BEST,
-                "Split Video (90s+)" to DownloadMode.TIKTOK_SPLIT
+                "Split Video (90s+)" to DownloadMode.TIKTOK_SPLIT,
+                "Thumbnail" to DownloadMode.THUMBNAIL
             )
             "YouTube" -> listOf(
                 "Best Video" to DownloadMode.YOUTUBE_BEST,
                 "Audio MP3" to DownloadMode.YOUTUBE_MP3,
-                "Audio M4A" to DownloadMode.YOUTUBE_M4A
+                "Audio M4A" to DownloadMode.YOUTUBE_M4A,
+                "Thumbnail" to DownloadMode.THUMBNAIL
             )
             "Facebook" -> listOf(
-                "Best Video" to DownloadMode.FACEBOOK_BEST
+                "Best Video" to DownloadMode.FACEBOOK_BEST,
+                "Thumbnail" to DownloadMode.THUMBNAIL
             )
             "WebPage" -> listOf(
                 "Complete (HTML+Assets)" to DownloadMode.WEBPAGE_COMPLETE,
                 "HTML Only" to DownloadMode.WEBPAGE_HTML
             )
             else -> listOf(
-                "Best Video" to DownloadMode.YOUTUBE_BEST
+                "Best Video" to DownloadMode.YOUTUBE_BEST,
+                "Thumbnail" to DownloadMode.THUMBNAIL
             )
         }
     }
@@ -200,6 +207,42 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                     )
                 }
             }
+            Text(
+                text = "Trim (optional)",
+                style = MaterialTheme.typography.labelLarge
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = trimStart,
+                    onValueChange = { trimStart = it },
+                    label = { Text("Start") },
+                    placeholder = { Text("00:00:10") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = trimEnd,
+                    onValueChange = { trimEnd = it },
+                    label = { Text("End") },
+                    placeholder = { Text("00:01:00") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = compressEnabled,
+                    onClick = { compressEnabled = !compressEnabled },
+                    label = { Text("Compress") }
+                )
+            }
         }
 
         if (effectivePlatform == "YouTube") {
@@ -237,6 +280,9 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                     val modeToRun = selectedMode
                     val qualityToRun = selectedQuality
                     val playlistToRun = playlistEnabled && effectivePlatform == "YouTube"
+                    val trimStartToRun = trimStart.trim()
+                    val trimEndToRun = trimEnd.trim()
+                    val compressToRun = compressEnabled
                     currentProcessId = processId
                     isRunning = true
                     progress = 0f
@@ -286,7 +332,10 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                                                     mode = modeToRun,
                                                     processId = processId,
                                                     quality = qualityToRun,
-                                                    allowPlaylist = playlistToRun
+                                                    allowPlaylist = playlistToRun,
+                                                    trimStart = trimStartToRun,
+                                                    trimEnd = trimEndToRun,
+                                                    compress = compressToRun
                                                 ) { p, line ->
                                                     scope.launch(Dispatchers.Main) {
                                                         if (currentProcessId == processId) {
@@ -298,7 +347,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                                                 withContext(Dispatchers.Main) {
                                                     if (currentProcessId == processId) {
                                                         progress = (index + 1f) / urls.size
-                                                        statusText = "${prefix}Download completed!"
+                                                        statusText = "${prefix}${if (modeToRun == DownloadMode.THUMBNAIL) "Thumbnail saved!" else "Download completed!"}"
                                                     }
                                                 }
                                             }

@@ -37,7 +37,7 @@ class VideoSplitter {
         }
     }
 
-    fun splitVideo(context: Context, inputFile: File, onProgress: (String) -> Unit = {}): List<Uri> {
+    fun splitVideo(context: Context, inputFile: File, compress: Boolean = false, onProgress: (String) -> Unit = {}): List<Uri> {
         DownloadEngine.init(context)
         val duration = probeDurationSeconds(inputFile)
         val workDir = File(context.cacheDir, "split_${System.currentTimeMillis()}").apply { mkdirs() }
@@ -45,7 +45,17 @@ class VideoSplitter {
         try {
             if (duration <= FIRST_PART_SECONDS) {
                 onProgress("Video is ${duration}s - saving directly")
-                val uri = savePart(context, inputFile, inputFile.name)
+                val source = if (compress) {
+                    onProgress("Compressing video...")
+                    val compressed = File(workDir, "${inputFile.nameWithoutExtension}.mp4")
+                    if (!runFfmpeg(context, inputFile, compressed, 0L, duration.takeIf { it > 0 }, true)) {
+                        throw IllegalStateException("FFmpeg compression failed")
+                    }
+                    compressed
+                } else {
+                    inputFile
+                }
+                val uri = savePart(context, source, source.name)
                 inputFile.delete()
                 return listOf(uri)
             }
@@ -59,7 +69,7 @@ class VideoSplitter {
                 val partName = "${baseName}_part_${index + 1}.mp4"
                 val partFile = File(workDir, partName)
                 onProgress("Splitting part ${index + 1}/${segments.size} (${segStart}s -> ${segEnd}s)...")
-                val ok = runFfmpeg(context, inputFile, partFile, segStart, segEnd - segStart)
+                val ok = runFfmpeg(context, inputFile, partFile, segStart, segEnd - segStart, compress)
                 if (ok && partFile.exists()) {
                     outputs.add(savePart(context, partFile, partName))
                 } else {
@@ -104,7 +114,8 @@ class VideoSplitter {
         inputFile: File,
         outputFile: File,
         startSeconds: Long,
-        durationSeconds: Long
+        durationSeconds: Long,
+        compress: Boolean
     ): Boolean {
         return try {
             val ffmpegBin = File(context.applicationInfo.nativeLibraryDir, "libffmpeg.so")
@@ -120,10 +131,10 @@ class VideoSplitter {
                 "-t", durationSeconds.toString(),
                 "-c:v", "libx264",
                 "-preset", "veryfast",
-                "-crf", "22",
+                "-crf", if (compress) "28" else "22",
                 "-pix_fmt", "yuv420p",
                 "-c:a", "aac",
-                "-b:a", "128k",
+                "-b:a", if (compress) "96k" else "128k",
                 "-movflags", "+faststart",
                 outputFile.absolutePath
             )

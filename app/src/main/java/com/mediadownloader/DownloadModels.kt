@@ -13,6 +13,7 @@ enum class DownloadMode {
     YOUTUBE_MP3,
     YOUTUBE_M4A,
     FACEBOOK_BEST,
+    THUMBNAIL,
     WEBPAGE_COMPLETE,
     WEBPAGE_HTML
 }
