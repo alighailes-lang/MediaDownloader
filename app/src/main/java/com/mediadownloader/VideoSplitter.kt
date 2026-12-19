@@ -114,7 +114,7 @@ class VideoSplitter {
         inputFile: File,
         outputFile: File,
         startSeconds: Long,
-        durationSeconds: Long,
+        durationSeconds: Long?,
         compress: Boolean
     ): Boolean {
         return try {
@@ -123,20 +123,27 @@ class VideoSplitter {
                 File(context.noBackupFilesDir, "youtubedl-android/packages/ffmpeg"),
                 "usr/lib"
             )
-            val command = listOf(
+            val command = mutableListOf(
                 ffmpegBin.absolutePath,
                 "-y",
                 "-ss", startSeconds.toString(),
-                "-i", inputFile.absolutePath,
-                "-t", durationSeconds.toString(),
-                "-c:v", "libx264",
-                "-preset", "veryfast",
-                "-crf", if (compress) "28" else "22",
-                "-pix_fmt", "yuv420p",
-                "-c:a", "aac",
-                "-b:a", if (compress) "96k" else "128k",
-                "-movflags", "+faststart",
-                outputFile.absolutePath
+                "-i", inputFile.absolutePath
+            )
+            if (durationSeconds != null && durationSeconds > 0) {
+                command.add("-t")
+                command.add(durationSeconds.toString())
+            }
+            command.addAll(
+                listOf(
+                    "-c:v", "libx264",
+                    "-preset", "veryfast",
+                    "-crf", if (compress) "28" else "22",
+                    "-pix_fmt", "yuv420p",
+                    "-c:a", "aac",
+                    "-b:a", if (compress) "96k" else "128k",
+                    "-movflags", "+faststart",
+                    outputFile.absolutePath
+                )
             )
             val process = ProcessBuilder(command)
                 .apply {
