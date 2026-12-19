@@ -24,6 +24,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
 
     var urlText by remember { mutableStateOf(initialUrl) }
     var selectedPlatform by remember { mutableStateOf("Auto") }
+    var selectedMode by remember { mutableStateOf(DownloadMode.TIKTOK_BEST) }
     var isRunning by remember { mutableStateOf(false) }
     var progress by remember { mutableFloatStateOf(0f) }
     var statusText by remember { mutableStateOf("Ready") }
@@ -36,6 +37,46 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
 
     LaunchedEffect(Unit) {
         errors = AppLogger.getLastErrors(5)
+    }
+
+    val effectivePlatform = remember(selectedPlatform, urlText) {
+        if (selectedPlatform != "Auto") selectedPlatform
+        else when (UrlNormalizer.detectPlatform(urlText)) {
+            Platform.TIKTOK -> "TikTok"
+            Platform.FACEBOOK -> "Facebook"
+            Platform.YOUTUBE -> "YouTube"
+            else -> "YouTube"
+        }
+    }
+
+    val modeOptions: List<Pair<String, DownloadMode>> = remember(effectivePlatform) {
+        when (effectivePlatform) {
+            "TikTok" -> listOf(
+                "Best Video" to DownloadMode.TIKTOK_BEST,
+                "Split Video (90s+)" to DownloadMode.TIKTOK_SPLIT
+            )
+            "YouTube" -> listOf(
+                "Best Video" to DownloadMode.YOUTUBE_BEST,
+                "Audio MP3" to DownloadMode.YOUTUBE_MP3,
+                "Audio M4A" to DownloadMode.YOUTUBE_M4A
+            )
+            "Facebook" -> listOf(
+                "Best Video" to DownloadMode.FACEBOOK_BEST
+            )
+            "WebPage" -> listOf(
+                "Complete (HTML+Assets)" to DownloadMode.WEBPAGE_COMPLETE,
+                "HTML Only" to DownloadMode.WEBPAGE_HTML
+            )
+            else -> listOf(
+                "Best Video" to DownloadMode.YOUTUBE_BEST
+            )
+        }
+    }
+
+    LaunchedEffect(modeOptions) {
+        if (modeOptions.none { it.second == selectedMode }) {
+            selectedMode = modeOptions.first().second
+        }
     }
 
     Column(
@@ -85,14 +126,35 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
             }
         }
 
+        Text(
+            text = "Platform",
+            style = MaterialTheme.typography.labelLarge
+        )
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            listOf("Auto", "TikTok", "YouTube", "WebPage").forEach { label ->
+            listOf("Auto", "TikTok", "YouTube", "Facebook", "WebPage").forEach { label ->
                 FilterChip(
                     selected = selectedPlatform == label,
                     onClick = { selectedPlatform = label },
+                    label = { Text(label) }
+                )
+            }
+        }
+
+        Text(
+            text = "Quality / Mode",
+            style = MaterialTheme.typography.labelLarge
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            modeOptions.forEach { (label, mode) ->
+                FilterChip(
+                    selected = selectedMode == mode,
+                    onClick = { selectedMode = mode },
                     label = { Text(label) }
                 )
             }
@@ -122,39 +184,39 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                                 val extracted = UrlNormalizer.extractUrls(raw).firstOrNull() ?: raw
                                 val normalized = UrlNormalizer.normalize(extracted)
 
-                                if (selectedPlatform == "WebPage") {
-                                    withContext(Dispatchers.Main) {
-                                        statusText = "Saving webpage..."
-                                    }
-                                    WebPageArchiver.saveComplete(normalized)
-                                    withContext(Dispatchers.Main) {
-                                        progress = 1f
-                                        statusText = "Saved to Documents/MediaDownloader_WebPages"
-                                    }
-                                } else {
-                                    val mode = when (selectedPlatform) {
-                                        "TikTok" -> DownloadMode.TIKTOK_BEST
-                                        "YouTube" -> DownloadMode.YOUTUBE_BEST
-                                        else -> when (UrlNormalizer.detectPlatform(normalized)) {
-                                            Platform.TIKTOK -> DownloadMode.TIKTOK_BEST
-                                            Platform.FACEBOOK -> DownloadMode.FACEBOOK_BEST
-                                            else -> DownloadMode.YOUTUBE_BEST
+                                when (selectedMode) {
+                                    DownloadMode.WEBPAGE_COMPLETE -> {
+                                        withContext(Dispatchers.Main) { statusText = "Saving complete webpage..." }
+                                        WebPageArchiver.saveComplete(normalized)
+                                        withContext(Dispatchers.Main) {
+                                            progress = 1f
+                                            statusText = "Saved to Documents/MediaDownloader_WebPages"
                                         }
                                     }
-                                    DownloadEngine.download(
-                                        context = context,
-                                        url = normalized,
-                                        mode = mode,
-                                        processId = processId
-                                    ) { p, line ->
-                                        scope.launch(Dispatchers.Main) {
-                                            progress = p
-                                            statusText = line.take(80)
+                                    DownloadMode.WEBPAGE_HTML -> {
+                                        withContext(Dispatchers.Main) { statusText = "Saving HTML..." }
+                                        WebPageArchiver.saveHtmlOnly(normalized)
+                                        withContext(Dispatchers.Main) {
+                                            progress = 1f
+                                            statusText = "HTML saved to Documents/MediaDownloader_WebPages"
                                         }
                                     }
-                                    withContext(Dispatchers.Main) {
-                                        progress = 1f
-                                        statusText = "Download completed!"
+                                    else -> {
+                                        DownloadEngine.download(
+                                            context = context,
+                                            url = normalized,
+                                            mode = selectedMode,
+                                            processId = processId
+                                        ) { p, line ->
+                                            scope.launch(Dispatchers.Main) {
+                                                progress = p
+                                                statusText = line.take(80)
+                                            }
+                                        }
+                                        withContext(Dispatchers.Main) {
+                                            progress = 1f
+                                            statusText = "Download completed!"
+                                        }
                                     }
                                 }
                             }
