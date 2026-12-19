@@ -1,0 +1,439 @@
+package com.mediadownloader
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.os.SystemClock
+import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.UUID
+
+data class DownloadUiState(
+    val isRunning: Boolean = false,
+    val progress: Float = 0f,
+    val statusText: String = "Ready",
+    val activeIndex: Int = 0,
+    val totalCount: Int = 0,
+    val errors: List<String> = emptyList()
+)
+
+data class DownloadRequest(
+    val urls: List<String>,
+    val mode: DownloadMode,
+    val quality: String = "Best",
+    val allowPlaylist: Boolean = false,
+    val trimStart: String? = null,
+    val trimEnd: String? = null,
+    val compress: Boolean = false
+)
+
+object DownloadState {
+    private val _state = MutableStateFlow(DownloadUiState())
+    val state: StateFlow<DownloadUiState> = _state.asStateFlow()
+
+    fun update(transform: (DownloadUiState) -> DownloadUiState) {
+        _state.update(transform)
+    }
+
+    fun setStatus(text: String) {
+        update { it.copy(statusText = text) }
+    }
+
+    fun setErrors(errors: List<String>) {
+        update { it.copy(errors = errors) }
+    }
+}
+
+class DownloadService : Service() {
+    private var serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var activeJob: Job? = null
+    private var activeProcessId: String? = null
+    private var lastNotifiedPercent = -1
+    private var lastNotifiedAt = 0L
+
+    override fun onCreate() {
+        super.onCreate()
+        createChannel()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_START -> {
+                val request = parseRequest(intent)
+                if (request == null || request.urls.isEmpty()) {
+                    DownloadState.update { it.copy(isRunning = false) }
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                if (activeJob?.isActive == true) {
+                    return START_NOT_STICKY
+                }
+                startDownload(request)
+            }
+            ACTION_CANCEL -> cancelActive()
+            else -> if (!DownloadState.state.value.isRunning) stopSelf()
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        val processId = activeProcessId
+        activeProcessId = null
+        activeJob?.cancel()
+        activeJob = null
+        if (processId != null) {
+            try {
+                DownloadEngine.cancel(processId)
+            } catch (_: Exception) {
+            }
+        }
+        if (DownloadState.state.value.isRunning) {
+            DownloadState.update {
+                it.copy(isRunning = false, activeIndex = 0, totalCount = 0, statusText = "Cancelled")
+            }
+        }
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun startDownload(request: DownloadRequest) {
+        val urls = request.urls
+        val total = urls.size
+        val initialStatus = if (total > 1) "[1/$total] Starting..." else "Starting..."
+        DownloadState.update {
+            it.copy(
+                isRunning = true,
+                progress = 0f,
+                statusText = initialStatus,
+                activeIndex = 1,
+                totalCount = total,
+                errors = it.errors
+            )
+        }
+        lastNotifiedPercent = -1
+        lastNotifiedAt = 0L
+        val initialNotification = buildNotification(DownloadState.state.value)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                initialNotification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, initialNotification)
+        }
+
+        val processId = UUID.randomUUID().toString()
+        activeProcessId = processId
+        activeJob = serviceScope.launch {
+            var failed = 0
+            try {
+                urls.forEachIndexed { index, rawUrl ->
+                    if (!isActive || activeProcessId != processId) return@launch
+                    val prefix = if (total > 1) "[${index + 1}/$total] " else ""
+                    DownloadState.update {
+                        it.copy(activeIndex = index + 1, statusText = "${prefix}Starting...")
+                    }
+                    updateNotification(force = true)
+                    try {
+                        withContext(Dispatchers.IO) {
+                            val normalized = UrlNormalizer.normalize(rawUrl)
+                            when (request.mode) {
+                                DownloadMode.WEBPAGE_COMPLETE -> {
+                                    DownloadState.update {
+                                        it.copy(statusText = "${prefix}Saving complete webpage...")
+                                    }
+                                    updateNotification(force = true)
+                                    val result = WebPageArchiver.saveComplete(this@DownloadService, normalized)
+                                    val latestErrors = if (result.failedAssets.isNotEmpty()) {
+                                        AppLogger.getLastErrors(5)
+                                    } else {
+                                        null
+                                    }
+                                    DownloadState.update { state ->
+                                        state.copy(
+                                            progress = (index + 1f) / total,
+                                            statusText = "${prefix}Saved to Documents/MediaDownloader_WebPages (${result.summary()})",
+                                            errors = latestErrors ?: state.errors
+                                        )
+                                    }
+                                    updateNotification(force = true)
+                                }
+                                DownloadMode.WEBPAGE_HTML -> {
+                                    DownloadState.update {
+                                        it.copy(statusText = "${prefix}Saving HTML...")
+                                    }
+                                    updateNotification(force = true)
+                                    WebPageArchiver.saveHtmlOnly(this@DownloadService, normalized)
+                                    DownloadState.update {
+                                        it.copy(
+                                            progress = (index + 1f) / total,
+                                            statusText = "${prefix}HTML saved to Documents/MediaDownloader_WebPages"
+                                        )
+                                    }
+                                    updateNotification(force = true)
+                                }
+                                else -> {
+                                    DownloadEngine.download(
+                                        context = this@DownloadService,
+                                        url = normalized,
+                                        mode = request.mode,
+                                        processId = processId,
+                                        quality = request.quality,
+                                        allowPlaylist = request.allowPlaylist,
+                                        trimStart = request.trimStart,
+                                        trimEnd = request.trimEnd,
+                                        compress = request.compress
+                                    ) { p, line ->
+                                        if (activeProcessId == processId) {
+                                            DownloadState.update {
+                                                it.copy(
+                                                    progress = (index + p) / total,
+                                                    statusText = "$prefix${line.take(80)}"
+                                                )
+                                            }
+                                            updateNotification()
+                                        }
+                                    }
+                                    val doneText = if (request.mode == DownloadMode.THUMBNAIL) {
+                                        "Thumbnail saved!"
+                                    } else {
+                                        "Download completed!"
+                                    }
+                                    DownloadState.update {
+                                        it.copy(
+                                            progress = (index + 1f) / total,
+                                            statusText = "$prefix$doneText"
+                                        )
+                                    }
+                                    updateNotification(force = true)
+                                }
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (!isActive || activeProcessId != processId) return@launch
+                        failed++
+                        val msg = e.message ?: "Unknown error"
+                        val latestErrors = withContext(Dispatchers.IO) {
+                            AppLogger.log("$rawUrl: $msg")
+                            AppLogger.getLastErrors(5)
+                        }
+                        DownloadState.update {
+                            it.copy(
+                                errors = latestErrors,
+                                statusText = "${prefix}Error: $msg"
+                            )
+                        }
+                        updateNotification(force = true)
+                    }
+                }
+                if (activeProcessId == processId) {
+                    DownloadState.update { state ->
+                        when {
+                            failed == 0 -> state.copy(
+                                progress = 1f,
+                                statusText = if (total > 1) {
+                                    "All $total downloads completed!"
+                                } else {
+                                    state.statusText
+                                }
+                            )
+                            total > 1 -> state.copy(
+                                progress = 1f,
+                                statusText = "Finished with $failed error(s)"
+                            )
+                            else -> state
+                        }
+                    }
+                    updateNotification(force = true)
+                }
+            } finally {
+                if (activeProcessId == processId) {
+                    DownloadState.update {
+                        it.copy(isRunning = false, activeIndex = 0, totalCount = 0)
+                    }
+                    activeJob = null
+                    activeProcessId = null
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+            }
+        }
+    }
+
+    private fun cancelActive() {
+        val processId = activeProcessId
+        activeProcessId = null
+        activeJob?.cancel()
+        activeJob = null
+        if (processId != null) {
+            Thread {
+                try {
+                    DownloadEngine.cancel(processId)
+                } catch (_: Exception) {
+                }
+            }.start()
+        }
+        DownloadState.update {
+            it.copy(isRunning = false, statusText = "Cancelled", activeIndex = 0, totalCount = 0)
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun createChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "Downloads",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Download progress and cancellation controls"
+                setShowBadge(false)
+            }
+            val manager = getSystemService(NotificationManager::class.java)
+            manager?.createNotificationChannel(channel)
+        }
+    }
+
+    private fun buildNotification(state: DownloadUiState): Notification {
+        val percent = (state.progress.coerceIn(0f, 1f) * 100).toInt()
+        val title = if (state.totalCount > 0) {
+            "Media Downloader [${state.activeIndex.coerceIn(1, state.totalCount)}/${state.totalCount}]"
+        } else {
+            "Media Downloader"
+        }
+        val text = "$percent% - ${state.statusText.ifBlank { "Downloading..." }}"
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openPendingIntent = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val cancelIntent = Intent(this, DownloadService::class.java).setAction(ACTION_CANCEL)
+        val cancelPendingIntent = PendingIntent.getService(
+            this,
+            1,
+            cancelIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_download)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .setProgress(100, percent, false)
+            .setContentIntent(openPendingIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cancel", cancelPendingIntent)
+            .build()
+    }
+
+    @Synchronized
+    private fun updateNotification(force: Boolean = false) {
+        val state = DownloadState.state.value
+        if (!state.isRunning) return
+        val percent = (state.progress.coerceIn(0f, 1f) * 100).toInt()
+        val now = SystemClock.elapsedRealtime()
+        if (!force && percent == lastNotifiedPercent && now - lastNotifiedAt < 1000L) return
+        lastNotifiedPercent = percent
+        lastNotifiedAt = now
+        val manager = getSystemService(NotificationManager::class.java)
+        manager?.notify(NOTIFICATION_ID, buildNotification(state))
+    }
+
+    private fun parseRequest(intent: Intent): DownloadRequest? {
+        val urls = intent.getStringArrayListExtra(EXTRA_URLS)
+            ?.filter { it.isNotBlank() }
+            .orEmpty()
+        if (urls.isEmpty()) return null
+        val modeName = intent.getStringExtra(EXTRA_MODE)
+        val mode = DownloadMode.entries.firstOrNull { it.name == modeName } ?: return null
+        return DownloadRequest(
+            urls = urls,
+            mode = mode,
+            quality = intent.getStringExtra(EXTRA_QUALITY) ?: "Best",
+            allowPlaylist = intent.getBooleanExtra(EXTRA_ALLOW_PLAYLIST, false),
+            trimStart = intent.getStringExtra(EXTRA_TRIM_START),
+            trimEnd = intent.getStringExtra(EXTRA_TRIM_END),
+            compress = intent.getBooleanExtra(EXTRA_COMPRESS, false)
+        )
+    }
+
+    companion object {
+        const val CHANNEL_ID = "downloads_channel"
+        const val NOTIFICATION_ID = 1001
+
+        private const val ACTION_START = "com.mediadownloader.action.START_DOWNLOAD"
+        private const val ACTION_CANCEL = "com.mediadownloader.action.CANCEL_DOWNLOAD"
+        private const val EXTRA_URLS = "extra_urls"
+        private const val EXTRA_MODE = "extra_mode"
+        private const val EXTRA_QUALITY = "extra_quality"
+        private const val EXTRA_ALLOW_PLAYLIST = "extra_allow_playlist"
+        private const val EXTRA_TRIM_START = "extra_trim_start"
+        private const val EXTRA_TRIM_END = "extra_trim_end"
+        private const val EXTRA_COMPRESS = "extra_compress"
+
+        fun start(context: Context, request: DownloadRequest) {
+            val intent = Intent(context.applicationContext, DownloadService::class.java).apply {
+                action = ACTION_START
+                putStringArrayListExtra(EXTRA_URLS, ArrayList(request.urls))
+                putExtra(EXTRA_MODE, request.mode.name)
+                putExtra(EXTRA_QUALITY, request.quality)
+                putExtra(EXTRA_ALLOW_PLAYLIST, request.allowPlaylist)
+                putExtra(EXTRA_TRIM_START, request.trimStart)
+                putExtra(EXTRA_TRIM_END, request.trimEnd)
+                putExtra(EXTRA_COMPRESS, request.compress)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun cancel(context: Context) {
+            val intent = Intent(context.applicationContext, DownloadService::class.java).apply {
+                action = ACTION_CANCEL
+            }
+            try {
+                context.startService(intent)
+            } catch (_: Exception) {
+                DownloadState.update {
+                    it.copy(isRunning = false, statusText = "Cancelled", activeIndex = 0, totalCount = 0)
+                }
+            }
+        }
+    }
+}

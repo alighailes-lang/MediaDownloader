@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.jsoup.Jsoup
@@ -15,12 +16,38 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
+data class WebPageArchiveResult(
+    val pageUri: Uri,
+    val assetsDownloaded: Int,
+    val failedAssets: List<String>
+) {
+    fun summary(): String {
+        val base = "$assetsDownloaded asset(s) saved"
+        if (failedAssets.isEmpty()) return base
+        val preview = failedAssets.take(3).joinToString("; ")
+        val extra = if (failedAssets.size > 3) "; +${failedAssets.size - 3} more" else ""
+        return "$base, ${failedAssets.size} failed: $preview$extra"
+    }
+}
+
 object WebPageArchiver {
     private val client = OkHttpClient.Builder()
         .followRedirects(true)
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .build()
+
+    private val cssUrlRegex = Regex("""url\(\s*(['"]?)([^'")]+?)\1\s*\)""", RegexOption.IGNORE_CASE)
+
+    private class AssetDownloadTracker {
+        var downloaded = 0
+        val failures = mutableListOf<String>()
+
+        fun recordFailure(url: String, reason: String) {
+            val entry = "$url ($reason)"
+            if (failures.none { it == entry }) failures.add(entry)
+        }
+    }
 
     private fun sanitize(name: String): String {
         return name
@@ -65,38 +92,156 @@ object WebPageArchiver {
         }
     }
 
-    fun saveComplete(context: Context, url: String): Uri {
+    fun saveComplete(context: Context, url: String): WebPageArchiveResult {
         val html = fetchHtml(url)
         val doc = Jsoup.parse(html, url)
         val staging = createStagingDir(context)
         val assetsDir = File(staging, "assets").apply { mkdirs() }
+        val tracker = AssetDownloadTracker()
+        var assetIndex = 0
 
-        doc.select("img[src]").forEachIndexed { idx, img ->
-            val absUrl = img.absUrl("src")
-            if (absUrl.startsWith("http")) {
-                val fileName = buildAssetName(assetsDir, absUrl, "image", idx)
-                downloadAsset(absUrl, assetsDir, fileName)?.let { file ->
-                    img.attr("src", "assets/${file.name}")
+        try {
+            doc.select("img[src]").forEach { img ->
+                val absUrl = img.absUrl("src")
+                if (absUrl.startsWith("http", ignoreCase = true)) {
+                    val fileName = buildAssetName(assetsDir, absUrl, "image", assetIndex++)
+                    downloadAsset(absUrl, assetsDir, fileName, tracker)?.let { file ->
+                        img.attr("src", "assets/${file.name}")
+                    }
                 }
             }
-        }
 
-        doc.select("link[rel=stylesheet][href]").forEachIndexed { idx, link ->
-            val absUrl = link.absUrl("href")
-            if (absUrl.startsWith("http")) {
-                val fileName = buildAssetName(assetsDir, absUrl, "style.css", idx)
-                downloadAsset(absUrl, assetsDir, fileName)?.let { file ->
-                    link.attr("href", "assets/${file.name}")
+            doc.select("img[srcset], source[srcset]").forEach { element ->
+                val srcset = element.attr("srcset")
+                if (srcset.isNotBlank()) {
+                    val baseUri = element.baseUri().ifBlank { url }
+                    val rewritten = rewriteSrcset(srcset, baseUri, assetsDir, tracker) { assetIndex++ }
+                    if (rewritten != srcset) {
+                        element.attr("srcset", rewritten)
+                    }
                 }
             }
-        }
 
-        val relativeFolder = outputFolder(doc.title())
-        File(staging, "page.html").writeText(doc.outerHtml(), Charsets.UTF_8)
-        return try {
-            publish(context, staging, relativeFolder)
+            doc.select("script[src]").forEach { script ->
+                val absUrl = script.absUrl("src")
+                if (absUrl.startsWith("http", ignoreCase = true)) {
+                    val fileName = buildAssetName(assetsDir, absUrl, "script.js", assetIndex++)
+                    downloadAsset(absUrl, assetsDir, fileName, tracker)?.let { file ->
+                        script.attr("src", "assets/${file.name}")
+                    }
+                }
+            }
+
+            doc.select("link[rel=stylesheet][href]").forEach { link ->
+                val absUrl = link.absUrl("href")
+                if (absUrl.startsWith("http", ignoreCase = true)) {
+                    val fileName = buildAssetName(assetsDir, absUrl, "style.css", assetIndex++)
+                    downloadAsset(absUrl, assetsDir, fileName, tracker)?.let { file ->
+                        link.attr("href", "assets/${file.name}")
+                        rewriteCssUrls(file, absUrl, assetsDir, tracker) { assetIndex++ }
+                    }
+                }
+            }
+
+            val relativeFolder = outputFolder(doc.title())
+            File(staging, "page.html").writeText(doc.outerHtml(), Charsets.UTF_8)
+            val pageUri = publish(context, staging, relativeFolder)
+            val result = WebPageArchiveResult(pageUri, tracker.downloaded, tracker.failures.toList())
+            if (result.failedAssets.isNotEmpty()) {
+                AppLogger.log("Webpage archive: ${result.summary()}")
+            }
+            return result
         } finally {
             staging.deleteRecursively()
+        }
+    }
+
+    private fun rewriteSrcset(
+        srcset: String,
+        baseUrl: String,
+        assetsDir: File,
+        tracker: AssetDownloadTracker,
+        nextIndex: () -> Int
+    ): String {
+        val rewritten = srcset.split(Regex(""",\s*""")).mapNotNull { raw ->
+            val candidate = raw.trim()
+            if (candidate.isEmpty()) return@mapNotNull null
+            val parts = candidate.split(Regex("""\s+"""), limit = 2)
+            val urlToken = parts[0]
+            val descriptor = parts.getOrNull(1)?.trim().orEmpty()
+            val absUrl = resolveHttpUrl(baseUrl, urlToken) ?: return@mapNotNull candidate
+            val fileName = buildAssetName(assetsDir, absUrl, "image", nextIndex())
+            val file = downloadAsset(absUrl, assetsDir, fileName, tracker) ?: return@mapNotNull candidate
+            val local = "assets/${file.name}"
+            if (descriptor.isNotEmpty()) "$local $descriptor" else local
+        }
+        return rewritten.joinToString(", ")
+    }
+
+    private fun rewriteCssUrls(
+        cssFile: File,
+        cssUrl: String,
+        assetsDir: File,
+        tracker: AssetDownloadTracker,
+        nextIndex: () -> Int
+    ) {
+        val cssText = try {
+            cssFile.readText(Charsets.UTF_8)
+        } catch (e: Exception) {
+            tracker.recordFailure(cssUrl, "unreadable CSS: ${e.message ?: e.javaClass.simpleName}")
+            return
+        }
+        val matches = cssUrlRegex.findAll(cssText).toList()
+        if (matches.isEmpty()) return
+
+        val out = StringBuilder()
+        var last = 0
+        var changed = false
+        for (match in matches) {
+            out.append(cssText, last, match.range.first)
+            val rawUrl = match.groupValues[2]
+            val absUrl = resolveHttpUrl(cssUrl, rawUrl)
+            if (absUrl == null) {
+                out.append(match.value)
+            } else {
+                val fileName = buildAssetName(assetsDir, absUrl, "asset", nextIndex())
+                val file = downloadAsset(absUrl, assetsDir, fileName, tracker)
+                if (file != null) {
+                    out.append("url(\"${file.name}\")")
+                    changed = true
+                } else {
+                    out.append(match.value)
+                }
+            }
+            last = match.range.last + 1
+        }
+        out.append(cssText, last, cssText.length)
+        if (changed) {
+            try {
+                cssFile.writeText(out.toString(), Charsets.UTF_8)
+            } catch (e: Exception) {
+                tracker.recordFailure(cssUrl, "failed to rewrite CSS: ${e.message ?: e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    private fun resolveHttpUrl(baseUrl: String, raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        val lower = trimmed.lowercase(Locale.US)
+        if (lower.startsWith("data:") ||
+            lower.startsWith("blob:") ||
+            lower.startsWith("javascript:") ||
+            lower.startsWith("about:") ||
+            lower.startsWith("#")
+        ) {
+            return null
+        }
+        return try {
+            val resolved = baseUrl.toHttpUrlOrNull()?.resolve(trimmed) ?: return null
+            if (resolved.scheme == "http" || resolved.scheme == "https") resolved.toString() else null
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -118,17 +263,31 @@ object WebPageArchiver {
         return candidate
     }
 
-    private fun downloadAsset(url: String, dir: File, fileName: String): File? {
+    private fun downloadAsset(
+        url: String,
+        dir: File,
+        fileName: String,
+        tracker: AssetDownloadTracker
+    ): File? {
         return try {
             val req = Request.Builder().url(url).build()
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                val bytes = resp.body?.bytes() ?: return null
+                if (!resp.isSuccessful) {
+                    tracker.recordFailure(url, "HTTP ${resp.code}")
+                    return null
+                }
+                val bytes = resp.body?.bytes()
+                if (bytes == null || bytes.isEmpty()) {
+                    tracker.recordFailure(url, "empty body")
+                    return null
+                }
                 val outFile = File(dir, fileName)
                 outFile.writeBytes(bytes)
+                tracker.downloaded++
                 outFile
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            tracker.recordFailure(url, e.message ?: e.javaClass.simpleName)
             null
         }
     }
