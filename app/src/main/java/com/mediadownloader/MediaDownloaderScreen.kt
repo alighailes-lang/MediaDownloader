@@ -64,6 +64,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
     var deleteTarget by remember { mutableStateOf<HistoryEntry?>(null) }
     val uiState by DownloadState.state.collectAsState()
     val isPro by ProManager.isPro.collectAsState()
+    val licenseState by ProManager.licenseState.collectAsState()
     val downloadsToday by ProManager.downloadsToday.collectAsState()
     val isRunning = uiState.isRunning
     val progress = uiState.progress
@@ -383,6 +384,9 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
             }
             OutlinedButton(onClick = { showSettings = true }) {
                 Text("Settings")
+            }
+            OutlinedButton(onClick = { showUpgradeDialog(null, "") }) {
+                Text(if (isPro) "License" else "Upgrade")
             }
             OutlinedButton(onClick = { showLegal = true }) {
                 Text("About")
@@ -730,9 +734,15 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
         }
 
         val remainingFreeDownloads = (ProManager.FREE_DAILY_LIMIT - downloadsToday).coerceAtLeast(0)
+        val proPlanText = when {
+            licenseState.isPro && licenseState.lifetime -> "Pro plan: unlimited downloads (lifetime)"
+            licenseState.isPro && licenseState.expiresAt > 0L ->
+                "Pro plan: unlimited downloads · expires ${LicenseManager.expiryLabel(licenseState.expiresAt)}"
+            else -> "Pro plan: unlimited downloads"
+        }
         Text(
             text = if (isPro) {
-                "Pro plan: unlimited downloads"
+                proPlanText
             } else {
                 "Free plan: $remainingFreeDownloads of ${ProManager.FREE_DAILY_LIMIT} downloads left today"
             },

@@ -261,6 +261,7 @@ class DownloadService : Service() {
             stopSelf()
             return
         }
+        ProManager.refreshLicense(this)
         val gate = ProManager.checkRequest(this, request, settings)
         if (!gate.allowed) {
             DownloadState.update {

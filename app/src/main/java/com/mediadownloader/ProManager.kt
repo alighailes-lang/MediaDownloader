@@ -66,6 +66,7 @@ object ProManager {
 
     private val _isPro = MutableStateFlow(false)
     val isPro: StateFlow<Boolean> = _isPro.asStateFlow()
+    val licenseState: StateFlow<LicenseState> = LicenseManager.state
 
     private val _downloadsToday = MutableStateFlow(0)
     val downloadsToday: StateFlow<Int> = _downloadsToday.asStateFlow()
@@ -76,15 +77,41 @@ object ProManager {
     @Synchronized
     fun initialize(context: Context) {
         val store = preferences(context)
-        _isPro.value = store.getBoolean(KEY_IS_PRO, false)
+        val license = LicenseManager.initialize(context)
+        val debugOverride = BuildConfig.DEBUG && store.getBoolean(KEY_IS_PRO, false)
+        _isPro.value = license.isPro || debugOverride
         refreshDailyLocked(store)
+    }
+
+    @Synchronized
+    fun refreshLicense(context: Context) {
+        val store = preferences(context)
+        val license = LicenseManager.refresh(context)
+        val debugOverride = BuildConfig.DEBUG && store.getBoolean(KEY_IS_PRO, false)
+        _isPro.value = license.isPro || debugOverride
+    }
+
+    @Synchronized
+    fun activateLicense(context: Context, rawKey: String): LicenseActivationResult {
+        val result = LicenseManager.activate(context, rawKey)
+        if (result.success) {
+            _isPro.value = true
+        }
+        return result
+    }
+
+    @Synchronized
+    fun clearLicense(context: Context) {
+        LicenseManager.clear(context)
+        preferences(context).edit().remove(KEY_IS_PRO).apply()
+        _isPro.value = false
     }
 
     @Synchronized
     fun setPro(context: Context, enabled: Boolean) {
         val store = preferences(context)
         store.edit().putBoolean(KEY_IS_PRO, enabled).apply()
-        _isPro.value = enabled
+        _isPro.value = enabled || LicenseManager.state.value.isPro
     }
 
     @Synchronized

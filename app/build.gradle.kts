@@ -8,7 +8,7 @@ val commercialVersionName: String =
     providers.gradleProperty("commercialVersionName").orNull?.takeIf { it.isNotBlank() }
         ?: providers.environmentVariable("COMMERCIAL_VERSION_NAME").orNull?.takeIf { it.isNotBlank() }
         ?: "1.0.0"
-val commercialVersionCode = 17
+val commercialVersionCode = 18
 
 val keystorePath: String? = providers.environmentVariable("KEYSTORE_PATH").orNull
     ?.takeIf { it.isNotBlank() }

@@ -6,3 +6,7 @@ local.properties
 *.jks
 *.keystore
 keystore.properties
+*.pem
+*.key
+.mediadownloader-license/
+tools/*.pem

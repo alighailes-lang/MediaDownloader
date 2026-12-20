@@ -11,11 +11,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -26,7 +26,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun ProBadge(modifier: Modifier = Modifier) {
@@ -63,13 +65,12 @@ fun UpgradeDialog(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val isPro by ProManager.isPro.collectAsState()
+    val licenseState by ProManager.licenseState.collectAsState()
+    val deviceHashPrefix = remember(context) { LicenseManager.deviceHashPrefix(context) }
+    var licenseInput by remember { mutableStateOf("") }
     var working by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf("") }
-
-    LaunchedEffect(isPro) {
-        if (isPro) onDismiss()
-    }
+    var statusIsError by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -78,7 +79,7 @@ fun UpgradeDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 520.dp)
+                    .heightIn(max = 560.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -104,11 +105,56 @@ fun UpgradeDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                Text("License", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    text = if (licenseState.hasStoredKey || licenseState.isPro) {
+                        licenseState.message
+                    } else {
+                        "Free plan — enter a license key to unlock Pro."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = when {
+                        licenseState.isPro -> MaterialTheme.colorScheme.primary
+                        licenseState.hasStoredKey -> MaterialTheme.colorScheme.error
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
+                if (licenseState.hasStoredKey || licenseState.isPro) {
+                    val expiryText = when {
+                        licenseState.lifetime -> "Lifetime"
+                        licenseState.expiresAt > 0L -> LicenseManager.expiryLabel(licenseState.expiresAt)
+                        else -> "Unknown"
+                    }
+                    Text(
+                        text = "Expires: $expiryText",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                OutlinedTextField(
+                    value = licenseInput,
+                    onValueChange = { licenseInput = it },
+                    label = { Text("License key") },
+                    placeholder = { Text("MDPRO1-...") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = false,
+                    maxLines = 4,
+                    enabled = !working
+                )
+                Text(
+                    text = "Device hash: $deviceHashPrefix",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 if (statusMessage.isNotBlank()) {
                     Text(
                         text = statusMessage,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (statusIsError) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        }
                     )
                 }
             }
@@ -117,36 +163,50 @@ fun UpgradeDialog(
             TextButton(
                 onClick = {
                     if (working) return@TextButton
+                    val key = licenseInput.trim()
+                    if (key.isBlank()) {
+                        statusMessage = "Paste a license key first"
+                        statusIsError = true
+                        return@TextButton
+                    }
                     working = true
                     scope.launch {
-                        val result = ProManager.purchasePro(context)
-                        statusMessage = result.message
+                        val result = withContext(Dispatchers.Default) {
+                            ProManager.activateLicense(context, key)
+                        }
+                        statusMessage = if (result.success) {
+                            "License activated."
+                        } else {
+                            result.message
+                        }
+                        statusIsError = !result.success
+                        if (result.success) licenseInput = ""
                         working = false
                     }
                 },
                 enabled = !working
             ) {
-                Text(if (working) "Please wait..." else "Upgrade")
+                Text(if (working) "Checking..." else "Activate")
             }
         },
         dismissButton = {
             Row {
-                TextButton(
-                    onClick = {
-                        if (working) return@TextButton
-                        working = true
-                        scope.launch {
-                            val result = ProManager.restorePro(context)
-                            statusMessage = result.message
-                            working = false
-                        }
-                    },
-                    enabled = !working
-                ) {
-                    Text("Restore")
+                if (licenseState.hasStoredKey || licenseState.isPro) {
+                    TextButton(
+                        onClick = {
+                            if (working) return@TextButton
+                            ProManager.clearLicense(context)
+                            licenseInput = ""
+                            statusMessage = "License cleared"
+                            statusIsError = false
+                        },
+                        enabled = !working
+                    ) {
+                        Text("Clear")
+                    }
                 }
                 TextButton(onClick = onDismiss) {
-                    Text("Not now")
+                    Text("Close")
                 }
             }
         }

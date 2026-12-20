@@ -22,9 +22,19 @@ object LogSanitizer {
         """(?i)\b(access_token|refresh_token|id_token|api_key|apikey|password|passwd|secret|signature|sig|token|auth)=([^&\s,;]+)"""
     )
     private val authSchemeRegex = Regex("""(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+""")
+    private val licenseKeyRegex = Regex("""MDPRO1-[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+=*""")
+    private val licenseFieldRegex = Regex(
+        """(?i)("license(?:_key|Key)?"\s*:\s*")([^"]*)(")"""
+    )
+    private val licenseValueRegex = Regex(
+        """(?i)\b(license(?:_key|Key)?)\s*[:=]\s*[^\s,;"']+"""
+    )
 
     fun sanitize(message: String, includeUrls: Boolean = false): String {
         var out = message
+        out = licenseKeyRegex.replace(out, "[redacted-license]")
+        out = licenseFieldRegex.replace(out, "$1[redacted]$3")
+        out = licenseValueRegex.replace(out, "$1=[redacted]")
         out = jsonHeaderRegex.replace(out, "$1[redacted]$3")
         out = headerRegex.replace(out, "$1: [redacted]")
         out = cookieOptionRegex.replace(out, "$1[redacted]")
