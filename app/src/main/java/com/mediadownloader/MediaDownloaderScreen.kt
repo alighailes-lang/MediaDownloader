@@ -134,8 +134,10 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                 "Cookies are a Pro feature. Upgrade to Pro to use saved cookies for previews."
             )
         } else {
-            val urls = UrlNormalizer.extractUrls(raw).ifEmpty { listOf(raw) }
-            if (urls.size != 1) {
+            val urls = UrlNormalizer.extractUrls(raw)
+            if (urls.isEmpty()) {
+                previewStatus = "Enter a valid http(s) URL to preview"
+            } else if (urls.size != 1) {
                 previewStatus = "Preview supports one URL at a time"
             } else {
                 previewJob?.cancel()
@@ -220,7 +222,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
         if (!settings.autoPreview || isRunning) return@LaunchedEffect
         val raw = urlText.trim()
         if (raw.isBlank()) return@LaunchedEffect
-        val urls = UrlNormalizer.extractUrls(raw).ifEmpty { listOf(raw) }
+        val urls = UrlNormalizer.extractUrls(raw)
         if (urls.size != 1) return@LaunchedEffect
         delay(900)
         startPreview()
@@ -295,6 +297,34 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
         selectedMode == DownloadMode.YOUTUBE_BEST ||
         selectedMode == DownloadMode.FACEBOOK_BEST
 
+    val trimmedUrl = urlText.trim()
+    val previewUrls = remember(trimmedUrl) { UrlNormalizer.extractUrls(trimmedUrl) }
+    val previewUrlState = when {
+        trimmedUrl.isBlank() -> PreviewUrlState.Empty
+        previewUrls.isEmpty() -> PreviewUrlState.Invalid
+        previewUrls.size > 1 -> PreviewUrlState.Multiple
+        else -> PreviewUrlState.Ready
+    }
+    val previewHelperText = when (previewUrlState) {
+        PreviewUrlState.Empty -> "Paste a link to enable preview and download."
+        PreviewUrlState.Invalid -> "Preview needs a valid http(s) URL."
+        PreviewUrlState.Multiple -> "Preview supports one URL at a time."
+        PreviewUrlState.Ready -> when {
+            previewLoading -> "Fetching preview details..."
+            previewInfo != null -> "Preview loaded for this link."
+            else -> "Valid link · ready to preview."
+        }
+    }
+    val previewReady = previewUrlState == PreviewUrlState.Ready
+    val remainingFreeDownloads = (ProManager.FREE_DAILY_LIMIT - downloadsToday).coerceAtLeast(0)
+    val planSummary = when {
+        isPro && licenseState.isPro && licenseState.lifetime -> "Pro plan · lifetime license"
+        isPro && licenseState.isPro && licenseState.expiresAt > 0L ->
+            "Pro plan · expires ${LicenseManager.expiryLabel(licenseState.expiresAt)}"
+        isPro -> "Pro plan · unlimited downloads"
+        else -> "Free plan · $remainingFreeDownloads of ${ProManager.FREE_DAILY_LIMIT} downloads left today"
+    }
+
     LaunchedEffect(isPro, settingsLoaded, modeOptions) {
         if (!settingsLoaded || isPro) return@LaunchedEffect
         val sanitized = settings.forPlan(false)
@@ -322,361 +352,387 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
             .fillMaxSize()
             .statusBarsPadding()
             .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Row(
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(
-                text = "Media Downloader",
-                style = MaterialTheme.typography.headlineMedium
-            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Media Downloader",
+                    style = MaterialTheme.typography.headlineSmall
+                )
+                Text(
+                    text = planSummary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (isPro) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
+            }
             if (isPro) ProBadge()
         }
 
-        OutlinedTextField(
-            value = urlText,
-            onValueChange = { urlText = it },
-            label = { Text("Paste URL or shared text") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = false,
-            maxLines = 3
-        )
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            OutlinedButton(
-                onClick = {
-                    val clip = clipboard.getText()?.text
-                    if (!clip.isNullOrBlank()) urlText = clip
-                },
-                modifier = Modifier.weight(1f)
-            ) {
-                Text("Paste")
-            }
-            OutlinedButton(
-                onClick = {
-                    urlText = ""
-                    DownloadState.update {
-                        if (it.isRunning) it else it.copy(progress = 0f, statusText = "Ready")
-                    }
-                },
-                modifier = Modifier.weight(1f)
-            ) {
-                Text("Clear")
-            }
-        }
-
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            OutlinedButton(
-                onClick = { startPreview() },
-                enabled = !previewLoading && !isRunning && urlText.isNotBlank()
-            ) {
-                Text(if (previewLoading) "Loading preview..." else "Preview")
-            }
-            OutlinedButton(onClick = { showSettings = true }) {
-                Text("Settings")
-            }
-            OutlinedButton(onClick = { showUpgradeDialog(null, "") }) {
-                Text(if (isPro) "License" else "Upgrade")
-            }
-            OutlinedButton(onClick = { showLegal = true }) {
-                Text("About")
-            }
-            OutlinedButton(
-                onClick = {
-                    if (!isPro && !cookiesEnabled) {
-                        showUpgradeDialog(Feature.COOKIES, "")
-                    } else {
-                        showCookiesDialog = true
-                    }
-                }
-            ) {
-                val suffix = when {
-                    cookiesSize <= 0L -> ""
-                    cookiesEnabled -> " (on)"
-                    else -> " (off)"
-                }
-                ProLabel("Cookies$suffix", !isPro)
-            }
-        }
-
-        if (previewStatus.isNotBlank()) {
+        SectionCard("Link & quick actions") {
+            OutlinedTextField(
+                value = urlText,
+                onValueChange = { urlText = it },
+                label = { Text("Paste URL or shared text") },
+                placeholder = { Text("https://...") },
+                modifier = Modifier.fillMaxWidth(),
+                minLines = 2,
+                maxLines = 3
+            )
             Text(
-                text = previewStatus,
-                style = MaterialTheme.typography.bodySmall,
-                color = if (previewLoading) {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                } else {
-                    MaterialTheme.colorScheme.error
+                text = previewHelperText,
+                style = MaterialTheme.typography.labelSmall,
+                color = when (previewUrlState) {
+                    PreviewUrlState.Ready -> MaterialTheme.colorScheme.primary
+                    PreviewUrlState.Empty -> MaterialTheme.colorScheme.onSurfaceVariant
+                    else -> MaterialTheme.colorScheme.error
                 }
             )
-        }
 
-        previewInfo?.let { info ->
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Text(
-                        text = info.title,
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                    val meta = buildList {
-                        info.durationSeconds?.let { add(formatDuration(it)) }
-                        if (info.uploader.isNotBlank()) add(info.uploader)
-                        if (info.site.isNotBlank()) add(info.site)
-                    }.joinToString(" • ")
-                    if (meta.isNotBlank()) {
-                        Text(
-                            text = meta,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    if (info.heights.isNotEmpty()) {
-                        Text(
-                            text = "Available: " + info.heights.joinToString(", ") { "${it}p" },
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
-                }
-            }
-        }
-
-        Text(
-            text = "Platform",
-            style = MaterialTheme.typography.labelLarge
-        )
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            listOf("Auto", "TikTok", "YouTube", "Facebook", "WebPage").forEach { label ->
-                FilterChip(
-                    selected = selectedPlatform == label,
-                    onClick = { selectedPlatform = label },
-                    label = { Text(label) }
-                )
-            }
-        }
-
-        Text(
-            text = "Quality / Mode",
-            style = MaterialTheme.typography.labelLarge
-        )
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            modeOptions.forEach { (label, mode) ->
-                val modeFeature = ProManager.featureForMode(mode)
-                val locked = modeFeature != null && !isPro
-                FilterChip(
-                    selected = selectedMode == mode,
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
                     onClick = {
-                        if (locked) {
-                            showUpgradeDialog(modeFeature, "")
-                        } else {
-                            selectedMode = mode
+                        val clip = clipboard.getText()?.text
+                        if (!clip.isNullOrBlank()) urlText = clip
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Paste")
+                }
+                OutlinedButton(
+                    onClick = {
+                        urlText = ""
+                        DownloadState.update {
+                            if (it.isRunning) it else it.copy(progress = 0f, statusText = "Ready")
                         }
                     },
-                    label = { ProLabel(label, locked) }
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Clear")
+                }
+            }
+
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = { startPreview() },
+                    enabled = previewReady && !previewLoading && !isRunning
+                ) {
+                    Text(if (previewLoading) "Loading..." else "Preview")
+                }
+                OutlinedButton(onClick = { showSettings = true }) {
+                    Text("Settings")
+                }
+                OutlinedButton(onClick = { showUpgradeDialog(null, "") }) {
+                    Text(if (isPro) "License" else "Upgrade")
+                }
+                OutlinedButton(
+                    onClick = {
+                        if (!isPro && !cookiesEnabled) {
+                            showUpgradeDialog(Feature.COOKIES, "")
+                        } else {
+                            showCookiesDialog = true
+                        }
+                    }
+                ) {
+                    val suffix = when {
+                        cookiesSize <= 0L -> ""
+                        cookiesEnabled -> " (on)"
+                        else -> " (off)"
+                    }
+                    ProLabel("Cookies$suffix", !isPro)
+                }
+                OutlinedButton(onClick = { showLegal = true }) {
+                    Text("About / Diagnostics")
+                }
+            }
+
+            if (previewStatus.isNotBlank()) {
+                Text(
+                    text = previewStatus,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (previewLoading) {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    } else {
+                        MaterialTheme.colorScheme.error
+                    }
                 )
+            }
+
+            previewInfo?.let { info ->
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surface
+                    )
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = info.title,
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        val meta = buildList {
+                            info.durationSeconds?.let { add(formatDuration(it)) }
+                            if (info.uploader.isNotBlank()) add(info.uploader)
+                            if (info.site.isNotBlank()) add(info.site)
+                        }.joinToString(" • ")
+                        if (meta.isNotBlank()) {
+                            Text(
+                                text = meta,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (info.heights.isNotEmpty()) {
+                            Text(
+                                text = "Available: " + info.heights.joinToString(", ") { "${it}p" },
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
+                }
             }
         }
 
-        if (selectedMode == DownloadMode.WEBPAGE_CRAWL) {
-            Text(
-                text = "Depth",
-                style = MaterialTheme.typography.labelLarge
-            )
+        SectionCard("Platform & mode") {
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                listOf(1, 2, 3).forEach { depth ->
+                listOf("Auto", "TikTok", "YouTube", "Facebook", "WebPage").forEach { label ->
                     FilterChip(
-                        selected = crawlDepth == depth,
-                        onClick = { crawlDepth = depth },
-                        label = { Text("$depth") }
+                        selected = selectedPlatform == label,
+                        onClick = { selectedPlatform = label },
+                        label = { Text(label) }
                     )
                 }
             }
-            Text(
-                text = "Max Pages",
-                style = MaterialTheme.typography.labelLarge
-            )
+
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                listOf(10, 20, 30, 50).forEach { pages ->
+                modeOptions.forEach { (label, mode) ->
+                    val modeFeature = ProManager.featureForMode(mode)
+                    val locked = modeFeature != null && !isPro
                     FilterChip(
-                        selected = crawlMaxPages == pages,
-                        onClick = { crawlMaxPages = pages },
-                        label = { Text("$pages") }
+                        selected = selectedMode == mode,
+                        onClick = {
+                            if (locked) {
+                                showUpgradeDialog(modeFeature, "")
+                            } else {
+                                selectedMode = mode
+                            }
+                        },
+                        label = { ProLabel(label, locked) }
                     )
+                }
+            }
+
+            if (selectedMode == DownloadMode.WEBPAGE_CRAWL) {
+                Text(
+                    text = "Crawl depth",
+                    style = MaterialTheme.typography.labelMedium
+                )
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(1, 2, 3).forEach { depth ->
+                        FilterChip(
+                            selected = crawlDepth == depth,
+                            onClick = { crawlDepth = depth },
+                            label = { Text("$depth") }
+                        )
+                    }
+                }
+                Text(
+                    text = "Max pages",
+                    style = MaterialTheme.typography.labelMedium
+                )
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(10, 20, 30, 50).forEach { pages ->
+                        FilterChip(
+                            selected = crawlMaxPages == pages,
+                            onClick = { crawlMaxPages = pages },
+                            label = { Text("$pages") }
+                        )
+                    }
                 }
             }
         }
 
         if (isVideoMode) {
+            SectionCard("Quality") {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf("Best", "1080p", "720p", "480p").forEach { quality ->
+                        val qualityFeature = ProManager.featureForQuality(quality)
+                        val locked = qualityFeature != null && !isPro
+                        FilterChip(
+                            selected = selectedQuality == quality,
+                            onClick = {
+                                if (locked) {
+                                    showUpgradeDialog(qualityFeature, "")
+                                } else {
+                                    selectedQuality = quality
+                                }
+                            },
+                            label = { ProLabel(quality, locked) }
+                        )
+                    }
+                }
+            }
+
+            SectionCard("Trim & compression") {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "Trim (optional)",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                    if (!isPro) {
+                        ProBadge(
+                            modifier = Modifier.clickable {
+                                showUpgradeDialog(Feature.TRIM, "")
+                            }
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        OutlinedTextField(
+                            value = trimStart,
+                            onValueChange = { if (isPro) trimStart = it },
+                            label = { Text("Start") },
+                            placeholder = { Text("00:00:10") },
+                            singleLine = true,
+                            readOnly = !isPro,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (!isPro) {
+                            Box(
+                                modifier = Modifier
+                                    .matchParentSize()
+                                    .clickable { showUpgradeDialog(Feature.TRIM, "") }
+                            )
+                        }
+                    }
+                    Box(modifier = Modifier.weight(1f)) {
+                        OutlinedTextField(
+                            value = trimEnd,
+                            onValueChange = { if (isPro) trimEnd = it },
+                            label = { Text("End") },
+                            placeholder = { Text("00:01:00") },
+                            singleLine = true,
+                            readOnly = !isPro,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (!isPro) {
+                            Box(
+                                modifier = Modifier
+                                    .matchParentSize()
+                                    .clickable { showUpgradeDialog(Feature.TRIM, "") }
+                            )
+                        }
+                    }
+                }
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val compressLocked = !isPro
+                    FilterChip(
+                        selected = compressEnabled && isPro,
+                        onClick = {
+                            if (compressLocked) {
+                                showUpgradeDialog(Feature.COMPRESS, "")
+                            } else {
+                                compressEnabled = !compressEnabled
+                            }
+                        },
+                        label = { ProLabel("Compress", compressLocked) }
+                    )
+                }
+            }
+        }
+
+        SectionCard("Download options") {
+            if (effectivePlatform == "YouTube") {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val playlistLocked = !isPro
+                    FilterChip(
+                        selected = playlistEnabled && isPro,
+                        onClick = {
+                            if (playlistLocked) {
+                                showUpgradeDialog(Feature.BATCH_QUEUE, "")
+                            } else {
+                                playlistEnabled = !playlistEnabled
+                            }
+                        },
+                        label = { ProLabel("Playlist", playlistLocked) }
+                    )
+                }
+            }
+
             Text(
-                text = "Quality",
-                style = MaterialTheme.typography.labelLarge
+                text = "If file already exists",
+                style = MaterialTheme.typography.labelMedium
             )
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                listOf("Best", "1080p", "720p", "480p").forEach { quality ->
-                    val qualityFeature = ProManager.featureForQuality(quality)
-                    val locked = qualityFeature != null && !isPro
+                listOf(
+                    DuplicatePolicy.RENAME to "Rename",
+                    DuplicatePolicy.SKIP to "Skip",
+                    DuplicatePolicy.OVERWRITE to "Overwrite"
+                ).forEach { (policy, label) ->
                     FilterChip(
-                        selected = selectedQuality == quality,
-                        onClick = {
-                            if (locked) {
-                                showUpgradeDialog(qualityFeature, "")
-                            } else {
-                                selectedQuality = quality
-                            }
-                        },
-                        label = { ProLabel(quality, locked) }
+                        selected = duplicatePolicy == policy,
+                        onClick = { duplicatePolicy = policy },
+                        label = { Text(label) }
                     )
                 }
-            }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Text(
-                    text = "Trim (optional)",
-                    style = MaterialTheme.typography.labelLarge
-                )
-                if (!isPro) {
-                    ProBadge(
-                        modifier = Modifier.clickable {
-                            showUpgradeDialog(Feature.TRIM, "")
-                        }
-                    )
-                }
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Box(modifier = Modifier.weight(1f)) {
-                    OutlinedTextField(
-                        value = trimStart,
-                        onValueChange = { if (isPro) trimStart = it },
-                        label = { Text("Start") },
-                        placeholder = { Text("00:00:10") },
-                        singleLine = true,
-                        readOnly = !isPro,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    if (!isPro) {
-                        Box(
-                            modifier = Modifier
-                                .matchParentSize()
-                                .clickable { showUpgradeDialog(Feature.TRIM, "") }
-                        )
-                    }
-                }
-                Box(modifier = Modifier.weight(1f)) {
-                    OutlinedTextField(
-                        value = trimEnd,
-                        onValueChange = { if (isPro) trimEnd = it },
-                        label = { Text("End") },
-                        placeholder = { Text("00:01:00") },
-                        singleLine = true,
-                        readOnly = !isPro,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    if (!isPro) {
-                        Box(
-                            modifier = Modifier
-                                .matchParentSize()
-                                .clickable { showUpgradeDialog(Feature.TRIM, "") }
-                        )
-                    }
-                }
-            }
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                val compressLocked = !isPro
-                FilterChip(
-                    selected = compressEnabled && isPro,
-                    onClick = {
-                        if (compressLocked) {
-                            showUpgradeDialog(Feature.COMPRESS, "")
-                        } else {
-                            compressEnabled = !compressEnabled
-                        }
-                    },
-                    label = { ProLabel("Compress", compressLocked) }
-                )
-            }
-        }
-
-        if (effectivePlatform == "YouTube") {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                val playlistLocked = !isPro
-                FilterChip(
-                    selected = playlistEnabled && isPro,
-                    onClick = {
-                        if (playlistLocked) {
-                            showUpgradeDialog(Feature.BATCH_QUEUE, "")
-                        } else {
-                            playlistEnabled = !playlistEnabled
-                        }
-                    },
-                    label = { ProLabel("Playlist", playlistLocked) }
-                )
-            }
-        }
-
-        Text(
-            text = "If file already exists",
-            style = MaterialTheme.typography.labelLarge
-        )
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            listOf(
-                DuplicatePolicy.RENAME to "Rename",
-                DuplicatePolicy.SKIP to "Skip",
-                DuplicatePolicy.OVERWRITE to "Overwrite"
-            ).forEach { (policy, label) ->
-                FilterChip(
-                    selected = duplicatePolicy == policy,
-                    onClick = { duplicatePolicy = policy },
-                    label = { Text(label) }
-                )
             }
         }
 
@@ -732,23 +788,6 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                 Text("Cancel")
             }
         }
-
-        val remainingFreeDownloads = (ProManager.FREE_DAILY_LIMIT - downloadsToday).coerceAtLeast(0)
-        val proPlanText = when {
-            licenseState.isPro && licenseState.lifetime -> "Pro plan: unlimited downloads (lifetime)"
-            licenseState.isPro && licenseState.expiresAt > 0L ->
-                "Pro plan: unlimited downloads · expires ${LicenseManager.expiryLabel(licenseState.expiresAt)}"
-            else -> "Pro plan: unlimited downloads"
-        }
-        Text(
-            text = if (isPro) {
-                proPlanText
-            } else {
-                "Free plan: $remainingFreeDownloads of ${ProManager.FREE_DAILY_LIMIT} downloads left today"
-            },
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
 
         if (isRunning || progress > 0f) {
             LinearProgressIndicator(
@@ -1233,6 +1272,37 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                 AppSettings.save(context, updated)
             }
         )
+    }
+}
+
+private enum class PreviewUrlState {
+    Empty,
+    Invalid,
+    Multiple,
+    Ready
+}
+
+@Composable
+private fun SectionCard(
+    title: String,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.30f)
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall
+            )
+            content()
+        }
     }
 }
 

@@ -10,6 +10,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -81,7 +83,7 @@ fun UpgradeDialog(
                     .fillMaxWidth()
                     .heightIn(max = 560.dp)
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 if (message.isNotBlank()) {
                     Text(message, style = MaterialTheme.typography.bodyMedium)
@@ -92,6 +94,61 @@ fun UpgradeDialog(
                         style = MaterialTheme.typography.bodyMedium
                     )
                 }
+
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                    )
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "License status",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            if (licenseState.isPro) ProBadge()
+                        }
+                        Text(
+                            text = if (licenseState.hasStoredKey || licenseState.isPro) {
+                                licenseState.message
+                            } else {
+                                "Free plan — enter a license key to unlock Pro."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = when {
+                                licenseState.isPro -> MaterialTheme.colorScheme.primary
+                                licenseState.hasStoredKey -> MaterialTheme.colorScheme.error
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                        if (licenseState.hasStoredKey || licenseState.isPro) {
+                            val expiryText = when {
+                                licenseState.lifetime -> "Lifetime"
+                                licenseState.expiresAt > 0L -> LicenseManager.expiryLabel(licenseState.expiresAt)
+                                else -> "Unknown"
+                            }
+                            Text(
+                                text = "Expires: $expiryText",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Text(
+                            text = "Device: $deviceHashPrefix",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
                 Text("Pro includes:", style = MaterialTheme.typography.titleSmall)
                 Feature.entries.forEach { proFeature ->
                     Text(
@@ -105,32 +162,7 @@ fun UpgradeDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Text("License", style = MaterialTheme.typography.titleSmall)
-                Text(
-                    text = if (licenseState.hasStoredKey || licenseState.isPro) {
-                        licenseState.message
-                    } else {
-                        "Free plan — enter a license key to unlock Pro."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = when {
-                        licenseState.isPro -> MaterialTheme.colorScheme.primary
-                        licenseState.hasStoredKey -> MaterialTheme.colorScheme.error
-                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                    }
-                )
-                if (licenseState.hasStoredKey || licenseState.isPro) {
-                    val expiryText = when {
-                        licenseState.lifetime -> "Lifetime"
-                        licenseState.expiresAt > 0L -> LicenseManager.expiryLabel(licenseState.expiresAt)
-                        else -> "Unknown"
-                    }
-                    Text(
-                        text = "Expires: $expiryText",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+
                 OutlinedTextField(
                     value = licenseInput,
                     onValueChange = { licenseInput = it },
@@ -140,11 +172,6 @@ fun UpgradeDialog(
                     singleLine = false,
                     maxLines = 4,
                     enabled = !working
-                )
-                Text(
-                    text = "Device hash: $deviceHashPrefix",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 if (statusMessage.isNotBlank()) {
                     Text(
