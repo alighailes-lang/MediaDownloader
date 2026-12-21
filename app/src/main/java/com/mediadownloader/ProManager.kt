@@ -145,7 +145,9 @@ object ProManager {
         if (request.compress) return blocked(Feature.COMPRESS)
         featureForMode(request.mode)?.let { return blocked(it) }
         if (settings.downloadSubtitles) return blocked(Feature.SUBTITLES)
-        if (CookiesManager.isEnabled(context)) return blocked(Feature.COOKIES)
+        if (CookiesManager.isEnabled(context) && !isWebPageMode(request.mode)) {
+            return blocked(Feature.COOKIES)
+        }
         if (_downloadsToday.value >= FREE_DAILY_LIMIT) {
             return GateResult(
                 false,
@@ -155,6 +157,12 @@ object ProManager {
             )
         }
         return GateResult.ALLOWED
+    }
+
+    private fun isWebPageMode(mode: DownloadMode): Boolean {
+        return mode == DownloadMode.WEBPAGE_COMPLETE ||
+            mode == DownloadMode.WEBPAGE_HTML ||
+            mode == DownloadMode.WEBPAGE_CRAWL
     }
 
     fun featureForMode(mode: DownloadMode): Feature? {

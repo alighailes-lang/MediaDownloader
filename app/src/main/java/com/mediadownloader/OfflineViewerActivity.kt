@@ -45,10 +45,15 @@ class OfflineViewerActivity : Activity() {
             settings.allowContentAccess = true
             settings.blockNetworkLoads = true
             @Suppress("DEPRECATION")
-            settings.allowFileAccessFromFileURLs = true
+            settings.allowFileAccessFromFileURLs = false
             @Suppress("DEPRECATION")
             settings.allowUniversalAccessFromFileURLs = false
             webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    status.visibility = android.view.View.GONE
+                }
+
                 override fun shouldOverrideUrlLoading(
                     view: WebView?,
                     request: WebResourceRequest?
@@ -99,7 +104,6 @@ class OfflineViewerActivity : Activity() {
                 runOnUiThread {
                     status.text = "Loading offline archive..."
                     viewer.loadUrl(Uri.fromFile(primary).toString())
-                    viewer.postDelayed({ status.visibility = android.view.View.GONE }, 400)
                 }
             } catch (e: Exception) {
                 runOnUiThread {

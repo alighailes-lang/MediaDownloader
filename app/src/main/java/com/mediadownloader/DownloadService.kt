@@ -90,7 +90,9 @@ class DownloadService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        ProManager.initialize(this)
+        serviceScope.launch(Dispatchers.Default) {
+            ProManager.initialize(applicationContext)
+        }
         createChannel()
     }
 
@@ -111,7 +113,9 @@ class DownloadService : Service() {
                     updateNotification(force = true)
                     return START_NOT_STICKY
                 }
-                startDownload(request)
+                val job = serviceScope.launch { startDownload(request) }
+                activeJob = job
+                job.invokeOnCompletion { if (activeJob === job) activeJob = null }
             }
             ACTION_CANCEL -> cancelAll()
             ACTION_CANCEL_ITEM -> {
@@ -237,13 +241,14 @@ class DownloadService : Service() {
         updateNotification(force = true)
     }
 
-    private fun startDownload(request: DownloadRequest) {
-        val settings = AppSettings.load(this)
-        if (settings.wifiOnly && !NetworkStatus.isWifiConnected(this)) {
+    private suspend fun startDownload(request: DownloadRequest) {
+        val storedSettings = AppSettings.load(this)
+        if (storedSettings.wifiOnly && !NetworkStatus.isWifiConnected(this)) {
             DownloadState.update {
                 it.copy(
                     isRunning = false,
-                    statusText = "Wi-Fi required. Connect to Wi-Fi or disable Wi-Fi only in Settings."
+                    statusText = "Wi-Fi required. Connect to Wi-Fi or disable Wi-Fi only in Settings.",
+                    queue = emptyList()
                 )
             }
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -254,20 +259,25 @@ class DownloadService : Service() {
             DownloadState.update {
                 it.copy(
                     isRunning = false,
-                    statusText = "Not enough free space (150 MB required)"
+                    statusText = "Not enough free space (150 MB required)",
+                    queue = emptyList()
                 )
             }
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
         }
-        ProManager.refreshLicense(this)
-        val gate = ProManager.checkRequest(this, request, settings)
+        val (gate, settings) = withContext(Dispatchers.Default) {
+            ProManager.refreshLicense(this@DownloadService)
+            val effectiveSettings = storedSettings.forPlan(ProManager.isPro.value)
+            ProManager.checkRequest(this@DownloadService, request, effectiveSettings) to effectiveSettings
+        }
         if (!gate.allowed) {
             DownloadState.update {
                 it.copy(
                     isRunning = false,
-                    statusText = gate.message
+                    statusText = gate.message,
+                    queue = emptyList()
                 )
             }
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -300,50 +310,48 @@ class DownloadService : Service() {
         val concurrency = settings.concurrentDownloads.coerceIn(1, 3)
         val semaphore = Semaphore(concurrency)
         val warningCount = AtomicInteger(0)
-        activeJob = serviceScope.launch {
-            try {
-                supervisorScope {
-                    val jobs = items.mapIndexed { index, item ->
-                        val job = launch(start = CoroutineStart.LAZY) {
-                            semaphore.withPermit {
-                                if (activeBatchId != batchId) return@withPermit
-                                val current = DownloadState.state.value.queue
-                                    .firstOrNull { it.id == item.id }
-                                if (current == null || current.status != QueueItem.STATUS_PENDING) {
-                                    return@withPermit
-                                }
-                                processItem(
-                                    batchId = batchId,
-                                    request = request,
-                                    settings = settings,
-                                    item = item,
-                                    index = index,
-                                    total = total,
-                                    warningCount = warningCount
-                                )
+        try {
+            supervisorScope {
+                val jobs = items.mapIndexed { index, item ->
+                    val job = launch(start = CoroutineStart.LAZY) {
+                        semaphore.withPermit {
+                            if (activeBatchId != batchId) return@withPermit
+                            val current = DownloadState.state.value.queue
+                                .firstOrNull { it.id == item.id }
+                            if (current == null || current.status != QueueItem.STATUS_PENDING) {
+                                return@withPermit
                             }
+                            processItem(
+                                batchId = batchId,
+                                request = request,
+                                settings = settings,
+                                item = item,
+                                index = index,
+                                total = total,
+                                warningCount = warningCount
+                            )
                         }
-                        itemJobs[item.id] = job
-                        job.invokeOnCompletion { itemJobs.remove(item.id) }
-                        job
                     }
-                    jobs.forEach { it.start() }
-                    jobs.joinAll()
+                    itemJobs[item.id] = job
+                    job.invokeOnCompletion { itemJobs.remove(item.id) }
+                    job
                 }
-                if (activeBatchId == batchId) {
-                    finalizeBatch(batchId, total, warningCount.get())
+                jobs.forEach { it.start() }
+                jobs.joinAll()
+            }
+            if (activeBatchId == batchId) {
+                finalizeBatch(batchId, total, warningCount.get())
+            }
+        } finally {
+            if (activeBatchId == batchId) {
+                DownloadState.update {
+                    it.copy(isRunning = false, activeIndex = 0, totalCount = 0)
                 }
-            } finally {
-                if (activeBatchId == batchId) {
-                    DownloadState.update {
-                        it.copy(isRunning = false, activeIndex = 0, totalCount = 0)
-                    }
-                    activeJob = null
-                    activeBatchId = null
-                    itemJobs.clear()
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
-                }
+                activeJob = null
+                activeBatchId = null
+                itemJobs.clear()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
             }
         }
     }

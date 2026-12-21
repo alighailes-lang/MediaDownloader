@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -88,7 +89,13 @@ object DownloadHistory {
     ): Boolean {
         if (entry.uri.isBlank()) return false
         return try {
-            val uri = Uri.parse(entry.uri)
+            val rawUri = Uri.parse(entry.uri)
+            val uri = if (rawUri.scheme == "file") {
+                val file = rawUri.path?.let { File(it) } ?: return false
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            } else {
+                rawUri
+            }
             val mime = mimeTypeFor(context, uri, entry.title)
             val grantFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION
             try {

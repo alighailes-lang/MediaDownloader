@@ -55,7 +55,7 @@ fun SettingsDialog(
     var crawlExcludePaths by remember(initial) { mutableStateOf(initial.crawlExcludePaths) }
     var clearingCache by remember { mutableStateOf(false) }
     var cacheMessage by remember { mutableStateOf("") }
-    val freeSpace = remember { StorageHelper.availableDownloadBytes() }
+    var freeSpace by remember { mutableStateOf(StorageHelper.availableDownloadBytes()) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -223,9 +223,11 @@ fun SettingsDialog(
                     onClick = {
                         clearingCache = true
                         scope.launch {
-                            val freed = withContext(Dispatchers.IO) {
-                                CacheCleaner.clearTempCache(context)
+                            val (freed, available) = withContext(Dispatchers.IO) {
+                                val cleared = CacheCleaner.clearTempCache(context)
+                                cleared to StorageHelper.availableDownloadBytes()
                             }
+                            freeSpace = available
                             cacheMessage = if (freed > 0L) {
                                 "Freed ${formatBytes(freed)}"
                             } else {

@@ -1,4 +1,4 @@
-﻿package com.mediadownloader
+package com.mediadownloader
 
 import android.content.ContentUris
 import android.content.ContentValues
@@ -11,8 +11,45 @@ import com.yausername.aria2c.Aria2c
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+
+internal object ActiveProcesses {
+    private val processes = ConcurrentHashMap<String, MutableSet<Process>>()
+    private val cancelled = ConcurrentHashMap.newKeySet<String>()
+
+    fun reset(processId: String) {
+        cancelled.remove(processId)
+    }
+
+    fun isCancelled(processId: String?): Boolean {
+        return processId != null && processId in cancelled
+    }
+
+    fun register(processId: String?, process: Process) {
+        if (processId == null) return
+        processes.computeIfAbsent(processId) { ConcurrentHashMap.newKeySet<Process>() }.add(process)
+    }
+
+    fun unregister(processId: String?, process: Process) {
+        if (processId == null) return
+        val active = processes[processId] ?: return
+        active.remove(process)
+        if (active.isEmpty()) processes.remove(processId, active)
+    }
+
+    fun cancel(processId: String) {
+        cancelled.add(processId)
+        processes.remove(processId)?.forEach { process ->
+            try {
+                process.destroy()
+            } catch (_: Exception) {
+            }
+        }
+    }
+}
 
 data class PreviewInfo(
     val title: String,
@@ -26,10 +63,10 @@ object DownloadEngine {
     @Volatile
     private var initialized = false
 
-    private val goneRegex = Regex("""\b410\b""")
+    private val goneRegex = Regex("""(?i)\b(?:http\s+error\s+410|410\s+gone|status\s*410)\b""")
     private val imageExtensions = setOf("jpg", "jpeg", "png", "webp")
     private val subtitleExtensions = setOf("vtt", "srt", "ass", "ssa", "lrc")
-    private val audioExtensions = setOf("mp3", "m4a", "aac", "opus", "ogg", "wav", "flac")
+    private val audioExtensions = setOf("mp3", "m4a", "m4v", "aac", "opus", "ogg", "wav", "flac", "webm")
     private const val DOWNLOAD_PROGRESS_CEILING = 0.9f
 
     @Synchronized
@@ -86,9 +123,10 @@ object DownloadEngine {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
         return try {
             val projection = arrayOf(MediaStore.MediaColumns._ID)
+            val normalizedPath = relativePath.trimEnd('/') + "/"
             val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND " +
-                "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
-            val args = arrayOf(displayName, "${relativePath.trimEnd('/')}%")
+                "${MediaStore.MediaColumns.RELATIVE_PATH} = ?"
+            val args = arrayOf(displayName, normalizedPath)
             context.contentResolver.query(collection, projection, selection, args, null)?.use { cursor ->
                 if (cursor.moveToFirst()) {
                     ContentUris.withAppendedId(collection, cursor.getLong(0))
@@ -283,7 +321,7 @@ object DownloadEngine {
         val extension = file.extension.lowercase()
         if (extension in subtitleExtensions) return false
         return when {
-            mode == DownloadMode.THUMBNAIL -> true
+            mode == DownloadMode.THUMBNAIL -> extension in imageExtensions
             isAudioMode(mode) -> extension in audioExtensions
             isVideoMode(mode) || isSplitMode(mode) -> extension !in imageExtensions
             else -> true
@@ -333,8 +371,10 @@ object DownloadEngine {
         outputFile: File,
         startSeconds: Long?,
         durationSeconds: Long?,
-        compress: Boolean
+        compress: Boolean,
+        processId: String?
     ): Boolean {
+        if (ActiveProcesses.isCancelled(processId)) return false
         return try {
             val ffmpegBin = File(context.applicationInfo.nativeLibraryDir, "libffmpeg.so")
             val ffmpegLibDir = File(
@@ -373,8 +413,19 @@ object DownloadEngine {
                 }
                 .redirectErrorStream(true)
                 .start()
-            process.inputStream.bufferedReader().use { it.readText() }
-            process.waitFor() == 0 && outputFile.exists() && outputFile.length() > 0
+            ActiveProcesses.register(processId, process)
+            try {
+                process.inputStream.bufferedReader().use { it.readText() }
+                val completed = process.waitFor() == 0
+                completed && !ActiveProcesses.isCancelled(processId) &&
+                    outputFile.exists() && outputFile.length() > 0
+            } finally {
+                ActiveProcesses.unregister(processId, process)
+                try {
+                    if (process.isAlive) process.destroy()
+                } catch (_: Exception) {
+                }
+            }
         } catch (_: Exception) {
             false
         }
@@ -385,13 +436,15 @@ object DownloadEngine {
         inputFile: File,
         trimStartSeconds: Long?,
         trimEndSeconds: Long?,
-        compress: Boolean
+        compress: Boolean,
+        processId: String?
     ): File {
         val needsTrim = trimStartSeconds != null || trimEndSeconds != null
         if (!needsTrim && !compress) return inputFile
         val output = File(inputFile.parentFile, "${inputFile.nameWithoutExtension}_processed.mp4")
         val duration = trimEndSeconds?.let { (it - (trimStartSeconds ?: 0L)).coerceAtLeast(1L) }
-        if (!runFfmpeg(context, inputFile, output, trimStartSeconds, duration, compress)) {
+        if (!runFfmpeg(context, inputFile, output, trimStartSeconds, duration, compress, processId)) {
+            if (ActiveProcesses.isCancelled(processId)) throw CancellationException("Cancelled")
             throw IllegalStateException("FFmpeg processing failed")
         }
         return output
@@ -485,178 +538,183 @@ object DownloadEngine {
                 throw IllegalArgumentException("End time must be after start time")
             }
         }
+        ActiveProcesses.reset(processId)
         val tempDir = getTempDir(context, processId)
         val isTikTok = url.contains("tiktok.com", ignoreCase = true)
         val safeLogUrl = LogSanitizer.sanitizeUrl(url)
 
-        fun buildRequest(useAria2c: Boolean, fallbackM3u8: Boolean): YoutubeDLRequest {
-            val req = YoutubeDLRequest(url)
-            req.addOption("-P", tempDir.absolutePath)
-            req.addOption("-o", "%(title).60s.%(ext)s")
-            req.addOption("--no-mtime")
-            req.addOption("--restrict-filenames")
-            if (!allowPlaylist) {
-                req.addOption("--no-playlist")
-            }
-            if (mode == DownloadMode.THUMBNAIL) {
-                req.addOption("--write-thumbnail")
-                req.addOption("--convert-thumbnails", "jpg")
-                req.addOption("--skip-download")
-            } else {
-                val format = audioFormat(mode)
-                if (format != null) {
-                    req.addOption("-x")
-                    req.addOption("--audio-format", format)
-                }
-                if (fallbackM3u8) {
-                    req.addOption("-f", "b[protocol^=m3u8]/best")
-                } else {
-                    qualityFormat(mode, quality)?.let { req.addOption("-f", it) }
-                }
-            }
-            if (downloadSubtitles && videoMode && mode != DownloadMode.THUMBNAIL) {
-                req.addOption("--write-subs")
-                req.addOption("--write-auto-subs")
-                req.addOption("--sub-langs", subtitleLangs.ifBlank { "ar,en" })
-                req.addOption("--embed-subs")
-            }
-            if (embedAudioMetadata && (mode == DownloadMode.AUDIO_MP3 || mode == DownloadMode.AUDIO_M4A)) {
-                req.addOption("--embed-thumbnail")
-                req.addOption("--add-metadata")
-            }
-            if (useAria2c && !isTikTok && mode != DownloadMode.THUMBNAIL) {
-                req.addOption("--downloader", "aria2c")
-                req.addOption("--downloader-args", "aria2c:-x8 -s8 -k1M --async-dns=true --async-dns-server=1.1.1.1,8.8.8.8")
-            }
-            CookiesManager.applyTo(context, req)
-            return req
-        }
-
         try {
-            YoutubeDL.getInstance().execute(buildRequest(useAria2c = !isTikTok, fallbackM3u8 = false), processId) { progress, _, line ->
-                onProgress(downloadProgress(progress), LogSanitizer.sanitize(line, includeUrls = true))
-            }
-        } catch (e: YoutubeDL.CanceledException) {
-            throw e
-        } catch (e: Exception) {
-            val msg = e.message.orEmpty()
-            AppLogger.log("Primary download failed: ${LogSanitizer.sanitize(msg, includeUrls = true)}")
-            if (goneRegex.containsMatchIn(msg)) {
-                YoutubeDL.getInstance().execute(buildRequest(useAria2c = false, fallbackM3u8 = true), processId) { progress, _, line ->
-                    onProgress(downloadProgress(progress), LogSanitizer.sanitize(line, includeUrls = true))
+            fun buildRequest(useAria2c: Boolean, fallbackM3u8: Boolean): YoutubeDLRequest {
+                val req = YoutubeDLRequest(url)
+                req.addOption("-P", tempDir.absolutePath)
+                req.addOption("-o", "%(title).60s.%(ext)s")
+                req.addOption("--no-mtime")
+                req.addOption("--restrict-filenames")
+                if (!allowPlaylist) {
+                    req.addOption("--no-playlist")
                 }
-            } else if (!isTikTok) {
-                YoutubeDL.getInstance().execute(buildRequest(useAria2c = false, fallbackM3u8 = false), processId) { progress, _, line ->
-                    onProgress(downloadProgress(progress), LogSanitizer.sanitize(line, includeUrls = true))
-                }
-            } else {
-                throw e
-            }
-        }
-
-        val downloaded = tempDir.listFiles()?.filter {
-            it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".tmp") &&
-                isDesiredOutput(mode, it)
-        }.orEmpty()
-        if (downloaded.isEmpty()) {
-            throw IllegalStateException("No output file was created")
-        }
-        val title = downloaded.firstOrNull()?.nameWithoutExtension?.ifBlank { url } ?: url
-        val outputs = mutableListOf<DownloadedOutput>()
-        val warnings = mutableListOf<String>()
-        var skipped = 0
-        when {
-            mode == DownloadMode.THUMBNAIL -> {
-                val images = downloaded.filter { it.extension.lowercase() in imageExtensions }
-                val preferred = images.filter {
-                    it.extension.equals("jpg", ignoreCase = true) || it.extension.equals("jpeg", ignoreCase = true)
-                }.ifEmpty { images }
-                if (preferred.isEmpty()) {
-                    throw IllegalStateException("No thumbnail was created")
-                }
-                preferred.forEach { file ->
-                    val saved = saveThumbnailToGallery(context, file, duplicatePolicy)
-                    if (saved != null) outputs.add(saved) else skipped++
-                }
-                onProgress(
-                    1f,
-                    if (outputs.isEmpty() && skipped > 0) "Skipped duplicate thumbnail" else "Thumbnail saved"
-                )
-            }
-            isSplitMode(mode) -> {
-                val splitter = VideoSplitter()
-                var totalParts = 0
-                val fileCount = downloaded.size.coerceAtLeast(1)
-                val postStart = DOWNLOAD_PROGRESS_CEILING
-                val postSpan = 1f - postStart
-                downloaded.forEachIndexed { fileIndex, file ->
-                    val fileBase = postStart + postSpan * fileIndex / fileCount
-                    val fileSpan = postSpan / fileCount
-                    val source = if (trimStartSeconds != null || trimEndSeconds != null) {
-                        onProgress(fileBase, "Trimming video...")
-                        processVideo(context, file, trimStartSeconds, trimEndSeconds, compress = false)
-                    } else {
-                        file
-                    }
-                    val result = splitter.splitVideo(context, source, compress) { fraction, message ->
-                        onProgress(
-                            (fileBase + fileSpan * fraction.coerceIn(0f, 1f)).coerceIn(0f, 1f),
-                            message
-                        )
-                    }
-                    if (result.outputs.isEmpty()) {
-                        val reason = result.summary()
-                        AppLogger.log("$safeLogUrl: ${LogSanitizer.sanitize(reason, includeUrls = true)}")
-                        throw IllegalStateException(reason)
-                    }
-                    result.outputs.forEach { uri -> outputs.add(describeSavedUri(context, uri)) }
-                    totalParts += result.outputs.size
-                    if (result.hasFailures) {
-                        val warning = if (fileCount > 1) {
-                            "${file.name}: ${result.summary()}"
-                        } else {
-                            result.summary()
-                        }
-                        warnings.add(warning)
-                        AppLogger.log("$safeLogUrl: ${LogSanitizer.sanitize(warning, includeUrls = true)}")
-                    }
-                }
-                val doneMessage = if (warnings.isNotEmpty()) {
-                    warnings.joinToString("; ")
+                if (mode == DownloadMode.THUMBNAIL) {
+                    req.addOption("--write-thumbnail")
+                    req.addOption("--convert-thumbnails", "jpg")
+                    req.addOption("--skip-download")
                 } else {
-                    "Split video into $totalParts part(s)"
-                }
-                onProgress(1f, doneMessage)
-            }
-            else -> {
-                downloaded.forEach { file ->
-                    val source = if (videoMode && (trimStartSeconds != null || trimEndSeconds != null || compress)) {
-                        onProgress(DOWNLOAD_PROGRESS_CEILING, if (trimStartSeconds != null || trimEndSeconds != null) "Trimming video..." else "Compressing video...")
-                        processVideo(context, file, trimStartSeconds, trimEndSeconds, compress)
-                    } else {
-                        file
+                    val format = audioFormat(mode)
+                    if (format != null) {
+                        req.addOption("-x")
+                        req.addOption("--audio-format", format)
                     }
-                    val displayName = if (source != file) {
-                        val base = file.nameWithoutExtension
-                        val ext = source.extension.ifBlank { "mp4" }
-                        "$base.$ext"
+                    if (fallbackM3u8) {
+                        req.addOption("-f", "b[protocol^=m3u8]/best")
                     } else {
-                        file.name
+                        qualityFormat(mode, quality)?.let { req.addOption("-f", it) }
                     }
-                    val saved = saveToGallery(context, source, mode, duplicatePolicy, displayName)
-                    if (saved != null) outputs.add(saved) else skipped++
                 }
-                if (videoMode && (trimStartSeconds != null || trimEndSeconds != null || compress)) {
-                    onProgress(1f, if (outputs.isEmpty() && skipped > 0) "Skipped duplicate" else "Video processed")
+                if (downloadSubtitles && videoMode && mode != DownloadMode.THUMBNAIL) {
+                    req.addOption("--write-subs")
+                    req.addOption("--write-auto-subs")
+                    req.addOption("--sub-langs", subtitleLangs.ifBlank { "ar,en" })
+                    req.addOption("--embed-subs")
+                }
+                if (embedAudioMetadata && isAudioMode(mode)) {
+                    req.addOption("--embed-thumbnail")
+                    req.addOption("--add-metadata")
+                }
+                if (useAria2c && !isTikTok && mode != DownloadMode.THUMBNAIL) {
+                    req.addOption("--downloader", "aria2c")
+                    req.addOption("--downloader-args", "aria2c:-x8 -s8 -k1M --async-dns=true --async-dns-server=1.1.1.1,8.8.8.8")
+                }
+                CookiesManager.applyTo(context, req)
+                return req
+            }
+
+            try {
+                YoutubeDL.getInstance().execute(buildRequest(useAria2c = !isTikTok, fallbackM3u8 = false), processId) { progress, _, line ->
+                    onProgress(downloadProgress(progress), LogSanitizer.sanitize(line, includeUrls = true))
+                }
+            } catch (e: YoutubeDL.CanceledException) {
+                throw e
+            } catch (e: Exception) {
+                val msg = e.message.orEmpty()
+                AppLogger.log("Primary download failed: ${LogSanitizer.sanitize(msg, includeUrls = true)}")
+                if (goneRegex.containsMatchIn(msg)) {
+                    YoutubeDL.getInstance().execute(buildRequest(useAria2c = false, fallbackM3u8 = true), processId) { progress, _, line ->
+                        onProgress(downloadProgress(progress), LogSanitizer.sanitize(line, includeUrls = true))
+                    }
+                } else if (!isTikTok) {
+                    YoutubeDL.getInstance().execute(buildRequest(useAria2c = false, fallbackM3u8 = false), processId) { progress, _, line ->
+                        onProgress(downloadProgress(progress), LogSanitizer.sanitize(line, includeUrls = true))
+                    }
+                } else {
+                    throw e
                 }
             }
+
+            val downloaded = tempDir.listFiles()?.filter {
+                it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".tmp") &&
+                    isDesiredOutput(mode, it)
+            }.orEmpty()
+            if (downloaded.isEmpty()) {
+                throw IllegalStateException("No output file was created")
+            }
+            val title = downloaded.firstOrNull()?.nameWithoutExtension?.ifBlank { url } ?: url
+            val outputs = mutableListOf<DownloadedOutput>()
+            val warnings = mutableListOf<String>()
+            var skipped = 0
+            when {
+                mode == DownloadMode.THUMBNAIL -> {
+                    val images = downloaded.filter { it.extension.lowercase() in imageExtensions }
+                    val preferred = images.filter {
+                        it.extension.equals("jpg", ignoreCase = true) || it.extension.equals("jpeg", ignoreCase = true)
+                    }.ifEmpty { images }
+                    if (preferred.isEmpty()) {
+                        throw IllegalStateException("No thumbnail was created")
+                    }
+                    preferred.forEach { file ->
+                        val saved = saveThumbnailToGallery(context, file, duplicatePolicy)
+                        if (saved != null) outputs.add(saved) else skipped++
+                    }
+                    onProgress(
+                        1f,
+                        if (outputs.isEmpty() && skipped > 0) "Skipped duplicate thumbnail" else "Thumbnail saved"
+                    )
+                }
+                isSplitMode(mode) -> {
+                    val splitter = VideoSplitter()
+                    var totalParts = 0
+                    val fileCount = downloaded.size.coerceAtLeast(1)
+                    val postStart = DOWNLOAD_PROGRESS_CEILING
+                    val postSpan = 1f - postStart
+                    downloaded.forEachIndexed { fileIndex, file ->
+                        val fileBase = postStart + postSpan * fileIndex / fileCount
+                        val fileSpan = postSpan / fileCount
+                        val source = if (trimStartSeconds != null || trimEndSeconds != null) {
+                            onProgress(fileBase, "Trimming video...")
+                            processVideo(context, file, trimStartSeconds, trimEndSeconds, compress = false, processId)
+                        } else {
+                            file
+                        }
+                        val result = splitter.splitVideo(context, source, compress, processId) { fraction, message ->
+                            onProgress(
+                                (fileBase + fileSpan * fraction.coerceIn(0f, 1f)).coerceIn(0f, 1f),
+                                message
+                            )
+                        }
+                        if (result.outputs.isEmpty()) {
+                            val reason = result.summary()
+                            AppLogger.log("$safeLogUrl: ${LogSanitizer.sanitize(reason, includeUrls = true)}")
+                            throw IllegalStateException(reason)
+                        }
+                        result.outputs.forEach { uri -> outputs.add(describeSavedUri(context, uri)) }
+                        totalParts += result.outputs.size
+                        if (result.hasFailures) {
+                            val warning = if (fileCount > 1) {
+                                "${file.name}: ${result.summary()}"
+                            } else {
+                                result.summary()
+                            }
+                            warnings.add(warning)
+                            AppLogger.log("$safeLogUrl: ${LogSanitizer.sanitize(warning, includeUrls = true)}")
+                        }
+                    }
+                    val doneMessage = if (warnings.isNotEmpty()) {
+                        warnings.joinToString("; ")
+                    } else {
+                        "Split video into $totalParts part(s)"
+                    }
+                    onProgress(1f, doneMessage)
+                }
+                else -> {
+                    downloaded.forEach { file ->
+                        val source = if (videoMode && (trimStartSeconds != null || trimEndSeconds != null || compress)) {
+                            onProgress(DOWNLOAD_PROGRESS_CEILING, if (trimStartSeconds != null || trimEndSeconds != null) "Trimming video..." else "Compressing video...")
+                            processVideo(context, file, trimStartSeconds, trimEndSeconds, compress, processId)
+                        } else {
+                            file
+                        }
+                        val displayName = if (source != file) {
+                            val base = file.nameWithoutExtension
+                            val ext = source.extension.ifBlank { "mp4" }
+                            "$base.$ext"
+                        } else {
+                            file.name
+                        }
+                        val saved = saveToGallery(context, source, mode, duplicatePolicy, displayName)
+                        if (saved != null) outputs.add(saved) else skipped++
+                    }
+                    if (videoMode && (trimStartSeconds != null || trimEndSeconds != null || compress)) {
+                        onProgress(1f, if (outputs.isEmpty() && skipped > 0) "Skipped duplicate" else "Video processed")
+                    }
+                }
+            }
+            return DownloadResult(title, outputs, skipped, warnings.toList())
+        } finally {
+            tempDir.deleteRecursively()
         }
-        tempDir.deleteRecursively()
-        return DownloadResult(title, outputs, skipped, warnings.toList())
     }
 
     fun preview(context: Context, url: String, processId: String): PreviewInfo {
         init(context)
+        ActiveProcesses.reset(processId)
         val request = YoutubeDLRequest(url)
         request.addOption("--dump-json")
         request.addOption("--no-playlist")
@@ -712,6 +770,7 @@ object DownloadEngine {
     }
 
     fun cancel(processId: String) {
+        ActiveProcesses.cancel(processId)
         try {
             YoutubeDL.getInstance().destroyProcessById(processId)
         } catch (_: Exception) {

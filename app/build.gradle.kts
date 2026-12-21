@@ -1,4 +1,4 @@
-﻿plugins {
+plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -8,7 +8,11 @@ val commercialVersionName: String =
     providers.gradleProperty("commercialVersionName").orNull?.takeIf { it.isNotBlank() }
         ?: providers.environmentVariable("COMMERCIAL_VERSION_NAME").orNull?.takeIf { it.isNotBlank() }
         ?: "1.0.0"
-val commercialVersionCode = 18
+val commercialVersionCode: Int =
+    providers.environmentVariable("COMMERCIAL_VERSION_CODE").orNull
+        ?.trim()
+        ?.toIntOrNull()
+        ?: 18
 
 val keystorePath: String? = providers.environmentVariable("KEYSTORE_PATH").orNull
     ?.takeIf { it.isNotBlank() }
@@ -65,11 +69,6 @@ android {
     }
 
     buildTypes {
-        debug {
-            if (hasReleaseSigning) {
-                signingConfig = signingConfigs.getByName("release")
-            }
-        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -97,10 +96,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     buildFeatures {
         compose = true
         buildConfig = true
@@ -110,6 +105,12 @@ android {
         jniLibs {
             useLegacyPackaging = true
         }
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
     }
 }
 
@@ -129,11 +130,13 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jsoup:jsoup:1.18.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
-    implementation("androidx.work:work-runtime-ktx:2.10.0")
 
     implementation("io.github.junkfood02.youtubedl-android:library:0.17.4")
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.17.4")
     implementation("io.github.junkfood02.youtubedl-android:aria2c:0.17.4")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }
 
 

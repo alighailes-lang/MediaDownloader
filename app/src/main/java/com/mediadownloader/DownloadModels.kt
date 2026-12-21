@@ -1,4 +1,4 @@
-﻿package com.mediadownloader
+package com.mediadownloader
 
 import android.content.Context
 import android.media.MediaScannerConnection
@@ -63,22 +63,6 @@ enum class DownloadMode {
     WEBPAGE_HTML,
     WEBPAGE_CRAWL
 }
-
-enum class DownloadStatus {
-    PENDING,
-    RUNNING,
-    COMPLETED,
-    FAILED,
-    CANCELLED
-}
-
-data class DownloadTask(
-    val url: String,
-    val mode: DownloadMode = DownloadMode.YOUTUBE_BEST,
-    var status: DownloadStatus = DownloadStatus.PENDING,
-    var progress: Float = 0f,
-    var message: String = ""
-)
 
 object StorageHelper {
     private const val MIN_FREE_BYTES = 500L * 1024L * 1024L

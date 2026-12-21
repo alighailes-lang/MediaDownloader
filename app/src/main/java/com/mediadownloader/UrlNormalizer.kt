@@ -1,5 +1,6 @@
-﻿package com.mediadownloader
+package com.mediadownloader
 
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.Locale
@@ -17,7 +18,6 @@ object UrlNormalizer {
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
 
     private val urlRegex = Regex("""(?i)\bhttps?://[^\s<>"']+""")
-    private val shortiesRegex = Regex("""(?i)https?://(?:www\.)?pornhub\.com/shorties/([A-Za-z0-9]+)""")
 
     private val client: OkHttpClient = OkHttpClient.Builder()
         .followRedirects(true)
@@ -42,17 +42,13 @@ object UrlNormalizer {
     }
 
     fun normalize(rawUrl: String): String {
-        var url = normalizeScheme(rawUrl.trim())
-        val shortiesMatch = shortiesRegex.find(url)
-        if (shortiesMatch != null) {
-            val id = shortiesMatch.groupValues[1]
-            url = "https://www.pornhub.com/view_video.php?viewkey=$id"
-        }
+        val url = normalizeScheme(rawUrl.trim())
         val lower = url.lowercase(Locale.US)
-        if (lower.contains("vt.tiktok.com") || lower.contains("vm.tiktok.com") || lower.contains("fb.watch")) {
-            url = resolveRedirect(url)
+        return if (lower.contains("vt.tiktok.com") || lower.contains("vm.tiktok.com") || lower.contains("fb.watch")) {
+            resolveRedirect(url)
+        } else {
+            url
         }
-        return url
     }
 
     fun resolveRedirect(url: String): String {
@@ -85,13 +81,20 @@ object UrlNormalizer {
     }
 
     fun detectPlatform(url: String): Platform {
-        val lower = url.lowercase(Locale.US)
+        val trimmed = url.trim()
+        val candidate = if (trimmed.contains("://")) trimmed else "https://$trimmed"
+        val host = candidate.toHttpUrlOrNull()?.host?.lowercase(Locale.US) ?: return Platform.OTHER
         return when {
-            lower.contains("tiktok.com") -> Platform.TIKTOK
-            lower.contains("youtube.com") || lower.contains("youtu.be") -> Platform.YOUTUBE
-            lower.contains("facebook.com") || lower.contains("fb.watch") || lower.contains("fb.com") -> Platform.FACEBOOK
+            hostMatches(host, "tiktok.com") -> Platform.TIKTOK
+            hostMatches(host, "youtube.com") || hostMatches(host, "youtu.be") -> Platform.YOUTUBE
+            hostMatches(host, "facebook.com") || hostMatches(host, "fb.watch") ||
+                hostMatches(host, "fb.com") -> Platform.FACEBOOK
             else -> Platform.OTHER
         }
+    }
+
+    private fun hostMatches(host: String, domain: String): Boolean {
+        return host == domain || host.endsWith(".$domain")
     }
 }
 

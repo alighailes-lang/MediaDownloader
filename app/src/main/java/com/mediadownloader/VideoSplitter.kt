@@ -1,4 +1,4 @@
-﻿package com.mediadownloader
+package com.mediadownloader
 
 import android.content.ContentValues
 import android.content.Context
@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import kotlinx.coroutines.CancellationException
 import java.io.File
 
 class VideoSplitter {
@@ -58,6 +59,7 @@ class VideoSplitter {
         context: Context,
         inputFile: File,
         compress: Boolean = false,
+        processId: String? = null,
         onProgress: (Float, String) -> Unit = { _, _ -> }
     ): SplitResult {
         DownloadEngine.init(context)
@@ -70,7 +72,8 @@ class VideoSplitter {
                 val source = if (compress) {
                     onProgress(0.25f, "Compressing video...")
                     val compressed = File(workDir, "${inputFile.nameWithoutExtension}.mp4")
-                    if (!runFfmpeg(context, inputFile, compressed, 0L, duration.takeIf { it > 0 }, true)) {
+                    if (!runFfmpeg(context, inputFile, compressed, 0L, duration.takeIf { it > 0 }, true, processId)) {
+                        if (ActiveProcesses.isCancelled(processId)) throw CancellationException("Cancelled")
                         throw IllegalStateException("FFmpeg compression failed")
                     }
                     compressed
@@ -90,6 +93,7 @@ class VideoSplitter {
             val total = segments.size
 
             segments.forEachIndexed { index, (segStart, segEnd) ->
+                if (ActiveProcesses.isCancelled(processId)) throw CancellationException("Cancelled")
                 val partNumber = index + 1
                 val partName = "${baseName}_part_${partNumber}.mp4"
                 val partFile = File(workDir, partName)
@@ -105,7 +109,8 @@ class VideoSplitter {
                         partFile,
                         segStart,
                         segEnd - segStart,
-                        compress
+                        compress,
+                        processId
                     )
                     if (rendered && partFile.exists()) {
                         outputs.add(savePart(context, partFile, partName))
@@ -114,6 +119,8 @@ class VideoSplitter {
                         failureReason = "FFmpeg produced no output"
                         false
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     failureReason = e.message ?: "unknown error"
                     false
@@ -121,6 +128,7 @@ class VideoSplitter {
                 if (partOk) {
                     onProgress(partNumber.toFloat() / total, "Saved part $partNumber/$total")
                 } else {
+                    if (ActiveProcesses.isCancelled(processId)) throw CancellationException("Cancelled")
                     failedSegments.add(partNumber)
                     AppLogger.log("Split part $partNumber/$total failed: ${failureReason ?: "unknown error"}")
                     onProgress(partNumber.toFloat() / total, "Failed part $partNumber/$total")
@@ -174,8 +182,10 @@ class VideoSplitter {
         outputFile: File,
         startSeconds: Long,
         durationSeconds: Long?,
-        compress: Boolean
+        compress: Boolean,
+        processId: String?
     ): Boolean {
+        if (ActiveProcesses.isCancelled(processId)) return false
         return try {
             val ffmpegBin = File(context.applicationInfo.nativeLibraryDir, "libffmpeg.so")
             val ffmpegLibDir = File(
@@ -210,8 +220,19 @@ class VideoSplitter {
                 }
                 .redirectErrorStream(true)
                 .start()
-            process.inputStream.bufferedReader().use { it.readText() }
-            process.waitFor() == 0 && outputFile.exists()
+            ActiveProcesses.register(processId, process)
+            try {
+                process.inputStream.bufferedReader().use { it.readText() }
+                val completed = process.waitFor() == 0
+                completed && !ActiveProcesses.isCancelled(processId) &&
+                    outputFile.exists() && outputFile.length() > 0
+            } finally {
+                ActiveProcesses.unregister(processId, process)
+                try {
+                    if (process.isAlive) process.destroy()
+                } catch (_: Exception) {
+                }
+            }
         } catch (_: Exception) {
             false
         }
@@ -247,9 +268,17 @@ class VideoSplitter {
             val targetDir = File(moviesDir, "MediaDownloader_Splits")
             if (!targetDir.exists()) targetDir.mkdirs()
             val target = File(targetDir, displayName)
-            source.copyTo(target, overwrite = true)
-            StorageHelper.scanFile(context, target)
-            return Uri.fromFile(target)
+            val output = if (target.exists()) {
+                val dot = displayName.lastIndexOf('.')
+                val base = if (dot > 0) displayName.substring(0, dot) else displayName
+                val ext = if (dot > 0) displayName.substring(dot + 1) else "mp4"
+                StorageHelper.nextSequentialFile(targetDir, base, ext.ifBlank { "mp4" })
+            } else {
+                target
+            }
+            source.copyTo(output, overwrite = true)
+            StorageHelper.scanFile(context, output)
+            return Uri.fromFile(output)
         }
     }
 }

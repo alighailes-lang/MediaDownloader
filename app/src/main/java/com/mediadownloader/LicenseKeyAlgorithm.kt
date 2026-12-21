@@ -1,6 +1,5 @@
 package com.mediadownloader
 
-import android.util.Base64
 import org.json.JSONObject
 import java.util.Locale
 
@@ -38,11 +37,10 @@ object LicenseKeyAlgorithm {
     const val PUBLIC_KEY_BASE64URL = "ScBD9_-CXuHPnIKUdoOXIiFNAvK22XY1fuQvJvzebLI"
 
     private const val MAX_KEY_LENGTH = 4096
+    private const val BASE64URL_CHARS =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
     private val base64UrlRegex = Regex("^[A-Za-z0-9_-]+={0,2}$")
-    private val devicePrefixRegex = Regex("^[0-9a-fA-F]{1,64}$")
-    private val publicKeyBytes: ByteArray by lazy {
-        decodeBase64Url(PUBLIC_KEY_BASE64URL) ?: error("Invalid embedded license public key")
-    }
+    private val devicePrefixRegex = Regex("^[0-9a-fA-F]{8,64}$")
 
     fun normalizeKey(rawKey: String): String {
         return rawKey.filterNot { it.isWhitespace() }
@@ -53,6 +51,22 @@ object LicenseKeyAlgorithm {
         expectedPackage: String,
         deviceHash: String?,
         nowSeconds: Long = System.currentTimeMillis() / 1000L
+    ): LicenseVerification {
+        return verifyWithPublicKey(
+            rawKey = rawKey,
+            publicKeyBase64Url = PUBLIC_KEY_BASE64URL,
+            expectedPackage = expectedPackage,
+            deviceHash = deviceHash,
+            nowSeconds = nowSeconds
+        )
+    }
+
+    internal fun verifyWithPublicKey(
+        rawKey: String,
+        publicKeyBase64Url: String,
+        expectedPackage: String,
+        deviceHash: String?,
+        nowSeconds: Long
     ): LicenseVerification {
         val normalized = normalizeKey(rawKey)
         if (normalized.isEmpty()) return LicenseVerification.Invalid("Paste a license key first")
@@ -74,7 +88,11 @@ object LicenseKeyAlgorithm {
         if (signature.size != 64) {
             return LicenseVerification.Invalid("License signature is invalid")
         }
-        if (!Ed25519.verify(publicKeyBytes, payloadBytes, signature)) {
+        val publicKey = decodeBase64Url(publicKeyBase64Url)
+        if (publicKey == null || publicKey.size != 32) {
+            return LicenseVerification.Invalid("License public key is invalid")
+        }
+        if (!Ed25519.verify(publicKey, payloadBytes, signature)) {
             return LicenseVerification.Invalid("Invalid license signature")
         }
 
@@ -158,13 +176,23 @@ object LicenseKeyAlgorithm {
     private fun decodeBase64Url(value: String): ByteArray? {
         if (!base64UrlRegex.matches(value)) return null
         val unpadded = value.trimEnd('=')
-        return try {
-            Base64.decode(
-                unpadded,
-                Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
-            )
-        } catch (_: IllegalArgumentException) {
-            null
+        val padding = value.length - unpadded.length
+        if (unpadded.length % 4 == 1) return null
+        if (padding > 0 && (unpadded.length + padding) % 4 != 0) return null
+        val output = ByteArray(unpadded.length * 3 / 4)
+        var buffer = 0
+        var bits = 0
+        var outIndex = 0
+        for (ch in unpadded) {
+            val digit = BASE64URL_CHARS.indexOf(ch)
+            if (digit < 0) return null
+            buffer = (buffer shl 6) or digit
+            bits += 6
+            if (bits >= 8) {
+                bits -= 8
+                output[outIndex++] = (buffer shr bits).toByte()
+            }
         }
+        return output.copyOf(outIndex)
     }
 }

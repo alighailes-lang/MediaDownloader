@@ -32,7 +32,7 @@ except ImportError as exc:  # pragma: no cover
 
 PREFIX = "MDPRO1-"
 DEFAULT_PACKAGE = "com.mediadownloader"
-DEVICE_HASH_RE = re.compile(r"^[0-9a-fA-F]{1,64}$")
+DEVICE_HASH_RE = re.compile(r"^[0-9a-fA-F]{8,64}$")
 HEX_SEED_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
@@ -135,7 +135,7 @@ def main() -> int:
 
     dev = args.device_hash.strip().lower()
     if dev and not DEVICE_HASH_RE.fullmatch(dev):
-        raise SystemExit("--device-hash must be 1-64 hex characters")
+        raise SystemExit("--device-hash must be 8-64 hex characters")
 
     key = load_private_key(args.private_key)
     if args.show_public_key:

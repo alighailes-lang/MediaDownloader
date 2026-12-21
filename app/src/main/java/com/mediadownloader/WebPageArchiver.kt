@@ -1,4 +1,4 @@
-﻿package com.mediadownloader
+package com.mediadownloader
 
 import android.content.ContentUris
 import android.content.ContentValues
@@ -61,7 +61,19 @@ data class WebPageArchiveResult(
 }
 
 object WebPageArchiver {
+    private const val USER_AGENT =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+    private const val MAX_ASSET_BYTES = 15L * 1024 * 1024
+    private val htmlAssetExtensions = setOf("html", "htm", "xhtml")
+
     private val client = OkHttpClient.Builder()
+        .addInterceptor { chain ->
+            chain.proceed(
+                chain.request().newBuilder()
+                    .header("User-Agent", USER_AGENT)
+                    .build()
+            )
+        }
         .followRedirects(true)
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
@@ -137,7 +149,7 @@ object WebPageArchiver {
     }
 
     private fun getTimestamp(): String {
-        return SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        return SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
     }
 
     private fun outputFolder(title: String): String {
@@ -148,13 +160,19 @@ object WebPageArchiver {
         return File(context.cacheDir, "web_${System.currentTimeMillis()}").apply { mkdirs() }
     }
 
-    private suspend fun fetchHtml(url: String): String {
+    private data class FetchedHtml(
+        val html: String,
+        val finalUrl: String
+    )
+
+    private suspend fun fetchHtml(url: String): FetchedHtml {
         val request = Request.Builder().url(url).build()
         return execute(request).use { response ->
             if (!response.isSuccessful) {
                 throw IllegalStateException("HTTP ${response.code} while fetching $url")
             }
-            response.body?.string() ?: throw IllegalStateException("Empty response body")
+            val html = response.body?.string() ?: throw IllegalStateException("Empty response body")
+            FetchedHtml(html, response.request.url.toString())
         }
     }
 
@@ -181,7 +199,7 @@ object WebPageArchiver {
     }
 
     suspend fun saveHtmlOnly(context: Context, url: String): Uri {
-        val html = fetchHtml(url)
+        val (html, _) = fetchHtml(url)
         val doc = Jsoup.parse(html, url)
         val staging = createStagingDir(context)
         val relativeFolder = outputFolder(doc.title())
@@ -194,7 +212,7 @@ object WebPageArchiver {
     }
 
     suspend fun saveComplete(context: Context, url: String): WebPageArchiveResult {
-        val html = fetchHtml(url)
+        val (html, _) = fetchHtml(url)
         val doc = Jsoup.parse(html, url)
         val staging = createStagingDir(context)
         val assetsDir = File(staging, "assets").apply { mkdirs() }
@@ -236,7 +254,7 @@ object WebPageArchiver {
     ): WebPageArchiveResult {
         val startUrl = normalizePageUrl(url)
             ?: throw IllegalArgumentException("Invalid webpage URL: $url")
-        val startHost = startUrl.toHttpUrlOrNull()?.host
+        var startHost = startUrl.toHttpUrlOrNull()?.host
             ?: throw IllegalArgumentException("Invalid webpage URL: $url")
         val depthLimit = depth.coerceIn(1, 3)
         val pageLimit = maxPages.coerceIn(1, 50)
@@ -264,7 +282,7 @@ object WebPageArchiver {
                 val target = queue.removeFirst()
                 attempts++
                 onProgress("[${attempts}/$pageLimit] Fetching ${target.url}")
-                val html = try {
+                val fetched = try {
                     fetchHtml(target.url)
                 } catch (e: CancellationException) {
                     throw e
@@ -277,6 +295,10 @@ object WebPageArchiver {
                     continue
                 }
 
+                if (pages.isEmpty() && target.depth == 0) {
+                    fetched.finalUrl.toHttpUrlOrNull()?.host?.let { startHost = it }
+                }
+                val html = fetched.html
                 val doc = Jsoup.parse(html, target.url)
                 rewritePageAssets(doc, target.url, store, processedCss)
                 val preferred = if (pages.isEmpty()) "index" else pageSlug(target.url)
@@ -540,6 +562,7 @@ object WebPageArchiver {
         fileName: String,
         tracker: AssetDownloadTracker
     ): File? {
+        val outFile = File(dir, fileName)
         return try {
             val req = Request.Builder().url(url).build()
             execute(req).use { resp ->
@@ -547,23 +570,66 @@ object WebPageArchiver {
                     tracker.recordFailure(url, "HTTP ${resp.code}")
                     return null
                 }
-                val bytes = resp.body?.bytes()
-                if (bytes == null || bytes.isEmpty()) {
+                if (outFile.extension.lowercase(Locale.US) !in htmlAssetExtensions &&
+                    isHtmlContentType(resp.header("Content-Type"))
+                ) {
+                    tracker.recordFailure(url, "unexpected HTML response")
+                    return null
+                }
+                val body = resp.body
+                if (body == null) {
                     tracker.recordFailure(url, "empty body")
                     return null
                 }
-                val outFile = File(dir, fileName)
-                outFile.writeBytes(bytes)
+                if (body.contentLength() > MAX_ASSET_BYTES) {
+                    tracker.recordFailure(url, "asset exceeds 15 MB limit")
+                    return null
+                }
+                var total = 0L
+                var oversized = false
+                body.byteStream().use { input ->
+                    BufferedOutputStream(outFile.outputStream()).use { output ->
+                        val buffer = ByteArray(16 * 1024)
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            total += read
+                            if (total > MAX_ASSET_BYTES) {
+                                oversized = true
+                                break
+                            }
+                            output.write(buffer, 0, read)
+                        }
+                    }
+                }
+                if (oversized) {
+                    outFile.delete()
+                    tracker.recordFailure(url, "asset exceeds 15 MB limit")
+                    return null
+                }
+                if (total == 0L) {
+                    outFile.delete()
+                    tracker.recordFailure(url, "empty body")
+                    return null
+                }
                 tracker.downloaded++
                 outFile
             }
         } catch (e: CancellationException) {
+            outFile.delete()
             throw e
         } catch (e: Exception) {
+            outFile.delete()
             currentCoroutineContext().ensureActive()
             tracker.recordFailure(url, e.message ?: e.javaClass.simpleName)
             null
         }
+    }
+
+    private fun isHtmlContentType(contentType: String?): Boolean {
+        val mime = contentType?.substringBefore(';')?.trim()?.lowercase(Locale.US) ?: return false
+        return mime == "text/html" || mime == "application/xhtml+xml"
     }
 
     private fun publish(context: Context, stagingDir: File, relativeFolder: String): Uri {

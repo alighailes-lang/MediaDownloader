@@ -1,4 +1,4 @@
-﻿package com.mediadownloader
+package com.mediadownloader
 
 import java.io.File
 import java.net.URI
@@ -67,6 +67,9 @@ object LogSanitizer {
 }
 
 object AppLogger {
+    private const val MAX_MEMORY_LOGS = 200
+    private const val MAX_LOG_BYTES = 256L * 1024L
+
     private var logFile: File? = null
     private val memoryLogs = mutableListOf<String>()
     private val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
@@ -77,7 +80,7 @@ object AppLogger {
         logFile = file
         val sanitizedMemory = memoryLogs.map { LogSanitizer.sanitize(it, includeUrls = true) }
         memoryLogs.clear()
-        memoryLogs.addAll(sanitizedMemory)
+        memoryLogs.addAll(sanitizedMemory.takeLast(MAX_MEMORY_LOGS))
         try {
             if (file.exists()) {
                 val raw = file.readText(Charsets.UTF_8)
@@ -87,6 +90,7 @@ object AppLogger {
                     .joinToString("\n")
                     .let { if (it.isEmpty()) "" else "$it\n" }
                 if (cleaned != raw) file.writeText(cleaned, Charsets.UTF_8)
+                trimLogFileIfNeeded(file)
             }
         } catch (_: Exception) {
         }
@@ -97,10 +101,26 @@ object AppLogger {
         val sanitized = LogSanitizer.sanitize(message, includeUrls = true)
         val entry = "[${fmt.format(Date())}] $sanitized"
         memoryLogs.add(entry)
+        if (memoryLogs.size > MAX_MEMORY_LOGS) {
+            memoryLogs.removeAt(0)
+        }
         try {
-            logFile?.appendText("$entry\n", Charsets.UTF_8)
+            logFile?.let { file ->
+                trimLogFileIfNeeded(file)
+                file.appendText("$entry\n", Charsets.UTF_8)
+            }
         } catch (_: Exception) {
         }
+    }
+
+    private fun trimLogFileIfNeeded(file: File) {
+        if (!file.exists() || file.length() <= MAX_LOG_BYTES) return
+        val bytes = file.readBytes()
+        val keepBytes = (MAX_LOG_BYTES / 2).toInt()
+        var start = (bytes.size - keepBytes).coerceAtLeast(0)
+        while (start < bytes.size && bytes[start] != '\n'.code.toByte()) start++
+        if (start < bytes.size) start++
+        file.writeBytes(bytes.copyOfRange(start, bytes.size))
     }
 
     @Synchronized

@@ -1,4 +1,4 @@
-﻿package com.mediadownloader
+package com.mediadownloader
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -80,11 +80,15 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
     }
 
     val startDownloadRequest: (DownloadRequest) -> Unit = { request ->
-        val gate = ProManager.checkRequest(context, request, settings)
-        if (gate.allowed) {
-            DownloadService.start(context, request)
-        } else {
-            showUpgradeDialog(gate.feature, gate.message)
+        scope.launch {
+            val gate = withContext(Dispatchers.Default) {
+                ProManager.checkRequest(context, request, settings.forPlan(isPro))
+            }
+            if (gate.allowed) {
+                DownloadService.start(context, request)
+            } else {
+                showUpgradeDialog(gate.feature, gate.message)
+            }
         }
     }
 
@@ -189,7 +193,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
     }
 
     LaunchedEffect(Unit) {
-        ProManager.initialize(context)
+        withContext(Dispatchers.Default) { ProManager.initialize(context) }
         val lastErrors = withContext(Dispatchers.IO) { AppLogger.getLastErrors(5) }
         if (!DownloadState.state.value.isRunning) {
             DownloadState.setErrors(lastErrors)
@@ -197,11 +201,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
         val savedHistory = withContext(Dispatchers.IO) { DownloadHistory.getAll(context) }
         DownloadState.setHistory(savedHistory)
         val loaded = withContext(Dispatchers.IO) { AppSettings.load(context) }
-        val planSettings = loaded.forPlan(ProManager.isPro.value)
-        if (planSettings != loaded) {
-            withContext(Dispatchers.IO) { AppSettings.save(context, planSettings) }
-        }
-        settings = planSettings
+        settings = loaded
         settingsLoaded = true
         refreshCookies()
     }
@@ -327,11 +327,6 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
 
     LaunchedEffect(isPro, settingsLoaded, modeOptions) {
         if (!settingsLoaded || isPro) return@LaunchedEffect
-        val sanitized = settings.forPlan(false)
-        if (sanitized != settings) {
-            settings = sanitized
-            withContext(Dispatchers.IO) { AppSettings.save(context, sanitized) }
-        }
         val safeMode = modeOptions.firstOrNull {
             ProManager.featureForMode(it.second) == null
         }?.second
@@ -351,6 +346,8 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
         modifier = Modifier
             .fillMaxSize()
             .statusBarsPadding()
+            .navigationBarsPadding()
+            .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -756,7 +753,11 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                         DownloadState.setStatus("Not enough free space (150 MB required)")
                         return@Button
                     }
-                    val urls = UrlNormalizer.extractUrls(raw).ifEmpty { listOf(raw) }
+                    val urls = UrlNormalizer.extractUrls(raw)
+                    if (urls.isEmpty()) {
+                        DownloadState.setStatus("Please enter a valid http(s) URL")
+                        return@Button
+                    }
                     startDownloadRequest(
                         DownloadRequest(
                             urls = urls,
