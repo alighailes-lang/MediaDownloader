@@ -12,7 +12,8 @@ data class AppSettings(
     val downloadSubtitles: Boolean = false,
     val subtitleLangs: String = "ar,en",
     val embedAudioMetadata: Boolean = false,
-    val crawlExcludePaths: String = ""
+    val crawlExcludePaths: String = "",
+    val errorReportingEnabled: Boolean = true
 ) {
     fun forPlan(isPro: Boolean): AppSettings {
         if (isPro) return this
@@ -31,6 +32,12 @@ data class AppSettings(
         private const val KEY_SUBTITLE_LANGS = "subtitle_langs"
         private const val KEY_EMBED_AUDIO_METADATA = "embed_audio_metadata"
         private const val KEY_CRAWL_EXCLUDE_PATHS = "crawl_exclude_paths"
+        private const val KEY_ERROR_REPORTING_ENABLED = "error_reporting_enabled"
+
+        fun isErrorReportingEnabled(context: Context): Boolean {
+            return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getBoolean(KEY_ERROR_REPORTING_ENABLED, true)
+        }
 
         fun load(context: Context): AppSettings {
             val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -41,7 +48,8 @@ data class AppSettings(
                 downloadSubtitles = prefs.getBoolean(KEY_DOWNLOAD_SUBTITLES, false),
                 subtitleLangs = prefs.getString(KEY_SUBTITLE_LANGS, "ar,en").orEmpty().ifBlank { "ar,en" },
                 embedAudioMetadata = prefs.getBoolean(KEY_EMBED_AUDIO_METADATA, false),
-                crawlExcludePaths = prefs.getString(KEY_CRAWL_EXCLUDE_PATHS, "").orEmpty()
+                crawlExcludePaths = prefs.getString(KEY_CRAWL_EXCLUDE_PATHS, "").orEmpty(),
+                errorReportingEnabled = prefs.getBoolean(KEY_ERROR_REPORTING_ENABLED, true)
             )
         }
 
@@ -54,6 +62,7 @@ data class AppSettings(
                 .putString(KEY_SUBTITLE_LANGS, settings.subtitleLangs.ifBlank { "ar,en" })
                 .putBoolean(KEY_EMBED_AUDIO_METADATA, settings.embedAudioMetadata)
                 .putString(KEY_CRAWL_EXCLUDE_PATHS, settings.crawlExcludePaths)
+                .putBoolean(KEY_ERROR_REPORTING_ENABLED, settings.errorReportingEnabled)
                 .apply()
         }
     }
@@ -67,6 +76,14 @@ object NetworkStatus {
         val capabilities = manager.getNetworkCapabilities(network) ?: return false
         return capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }
+
+    fun isOnline(context: Context): Boolean {
+        val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        val network = manager.activeNetwork ?: return false
+        val capabilities = manager.getNetworkCapabilities(network) ?: return false
+        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 }
 

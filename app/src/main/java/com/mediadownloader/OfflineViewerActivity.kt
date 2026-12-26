@@ -26,6 +26,8 @@ class OfflineViewerActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashAndErrorReporter.init(applicationContext)
+        BreadcrumbTracker.record("screen_open", "offline_viewer")
         val uriString = intent.getStringExtra(EXTRA_URI).orEmpty()
         if (uriString.isBlank()) {
             finish()

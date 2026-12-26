@@ -90,6 +90,7 @@ class DownloadService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        CrashAndErrorReporter.init(applicationContext)
         serviceScope.launch(Dispatchers.Default) {
             ProManager.initialize(applicationContext)
         }
@@ -273,6 +274,7 @@ class DownloadService : Service() {
             ProManager.checkRequest(this@DownloadService, request, effectiveSettings) to effectiveSettings
         }
         if (!gate.allowed) {
+            BreadcrumbTracker.record("pro_gate_hit", gate.feature?.name ?: "daily_limit")
             DownloadState.update {
                 it.copy(
                     isRunning = false,
@@ -286,6 +288,7 @@ class DownloadService : Service() {
         }
 
         val urls = request.urls
+        CrashAndErrorReporter.setTargetUrl(urls.firstOrNull().orEmpty())
         val total = urls.size
         val items = urls.map { url -> QueueItem(id = UUID.randomUUID().toString(), url = url) }
         val batchId = UUID.randomUUID().toString()
@@ -367,6 +370,7 @@ class DownloadService : Service() {
     ) {
         val prefix = if (total > 1) "[${index + 1}/$total] " else ""
         val processId = item.id
+        CrashAndErrorReporter.setTargetUrl(item.url)
         updateQueueItem(item.id) { if (it.status == QueueItem.STATUS_PENDING) it.copy(status = QueueItem.STATUS_RUNNING, progress = 0.01f) else it }
         if (activeBatchId != batchId) return
         DownloadState.update { it.copy(statusText = "${prefix}Starting...") }
@@ -624,6 +628,12 @@ class DownloadService : Service() {
                 AppLogger.log(
                     "${LogSanitizer.sanitizeUrl(item.url)}: " +
                         LogSanitizer.sanitize(msg, includeUrls = true)
+                )
+                CrashAndErrorReporter.captureError(
+                    message = msg,
+                    throwable = e,
+                    targetUrl = item.url,
+                    source = "DownloadService"
                 )
                 val failedEntry = HistoryEntry(
                     id = UUID.randomUUID().toString(),

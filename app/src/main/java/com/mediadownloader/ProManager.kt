@@ -81,6 +81,7 @@ object ProManager {
         val debugOverride = BuildConfig.DEBUG && store.getBoolean(KEY_IS_PRO, false)
         _isPro.value = license.isPro || debugOverride
         refreshDailyLocked(store)
+        TelemetryClient.pingIfDue(context, license)
     }
 
     @Synchronized
@@ -89,6 +90,7 @@ object ProManager {
         val license = LicenseManager.refresh(context)
         val debugOverride = BuildConfig.DEBUG && store.getBoolean(KEY_IS_PRO, false)
         _isPro.value = license.isPro || debugOverride
+        TelemetryClient.pingIfDue(context, license)
     }
 
     @Synchronized
@@ -96,8 +98,16 @@ object ProManager {
         val result = LicenseManager.activate(context, rawKey)
         if (result.success) {
             _isPro.value = true
+            TelemetryClient.pingIfDue(context, LicenseManager.state.value)
         }
         return result
+    }
+
+    @Synchronized
+    internal fun onLicenseRevoked() {
+        val store = prefs ?: return
+        val debugOverride = BuildConfig.DEBUG && store.getBoolean(KEY_IS_PRO, false)
+        _isPro.value = debugOverride
     }
 
     @Synchronized

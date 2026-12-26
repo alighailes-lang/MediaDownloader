@@ -9,20 +9,24 @@ import java.util.Locale
 object LogSanitizer {
     private val urlRegex = Regex("""(?i)https?://[^\s<>"']+""")
     private val jsonHeaderRegex = Regex(
-        """(?i)("(?:cookie|set-cookie|authorization|proxy-authorization)"\s*:\s*")([^"]*)(")"""
+        """(?i)("(?:cookie|set-cookie|authorization|proxy-authorization|x-api-key|x-auth-token|x-access-token)"\s*:\s*")([^"]*)(")"""
     )
     private val headerRegex = Regex(
-        """(?i)\b(cookie|set-cookie|authorization|proxy-authorization)\s*[:=]\s*[^\r\n]+"""
+        """(?i)\b(cookie|set-cookie|authorization|proxy-authorization|x-api-key|x-auth-token|x-access-token)\s*[:=]\s*[^\r\n]+"""
     )
     private val cookieOptionRegex = Regex("""(?i)(--cookies(?:-from-browser)?(?:\s+|=))\S+""")
     private val jsonSecretRegex = Regex(
-        """(?i)("(?:access_token|refresh_token|id_token|token|api_key|apikey|password|passwd|secret|signature|sig|auth)"\s*:\s*")([^"]*)(")"""
+        """(?i)("(?:access[_-]?token|refresh[_-]?token|id[_-]?token|session(?:[_-]?(?:id|token))?|token|api[_-]?key|secret[_-]?key|private[_-]?key|client[_-]?secret|password|passwd|secret|signature|sig|auth(?:[_-]?token)?)"\s*:\s*")([^"]*)(")"""
     )
     private val keyValueSecretRegex = Regex(
-        """(?i)\b(access_token|refresh_token|id_token|api_key|apikey|password|passwd|secret|signature|sig|token|auth)=([^&\s,;]+)"""
+        """(?i)\b(access[_-]?token|refresh[_-]?token|id[_-]?token|session(?:[_-]?(?:id|token))?|token|api[_-]?key|secret[_-]?key|private[_-]?key|client[_-]?secret|password|passwd|secret|signature|sig|auth(?:[_-]?token)?)(\s*[:=]\s*)([^&\s,;"']+)"""
     )
     private val authSchemeRegex = Regex("""(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+""")
-    private val licenseKeyRegex = Regex("""MDPRO1-[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+=*""")
+    private val jwtRegex = Regex("""\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b""")
+    private val providerTokenRegex = Regex(
+        """(?i)\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{16,})\b"""
+    )
+    private val licenseKeyRegex = Regex("""(?i)MDPRO1-[A-Za-z0-9_=-]+(?:\.[A-Za-z0-9_=-]+)*""")
     private val licenseFieldRegex = Regex(
         """(?i)("license(?:_key|Key)?"\s*:\s*")([^"]*)(")"""
     )
@@ -39,8 +43,10 @@ object LogSanitizer {
         out = headerRegex.replace(out, "$1: [redacted]")
         out = cookieOptionRegex.replace(out, "$1[redacted]")
         out = jsonSecretRegex.replace(out, "$1[redacted]$3")
-        out = keyValueSecretRegex.replace(out, "$1=[redacted]")
+        out = keyValueSecretRegex.replace(out, "$1$2[redacted]")
         out = authSchemeRegex.replace(out, "$1 [redacted]")
+        out = jwtRegex.replace(out, "[redacted-token]")
+        out = providerTokenRegex.replace(out, "[redacted-token]")
         out = if (includeUrls) {
             urlRegex.replace(out) { match -> sanitizeUrl(match.value) }
         } else {
@@ -111,6 +117,24 @@ object AppLogger {
             }
         } catch (_: Exception) {
         }
+    }
+
+    fun reportError(message: String, throwable: Throwable? = null, targetUrl: String = "") {
+        val detail = buildString {
+            append(message)
+            val reason = throwable?.message
+            if (!reason.isNullOrBlank() && reason != message) {
+                append(": ")
+                append(reason)
+            }
+        }
+        log(detail)
+        CrashAndErrorReporter.captureError(
+            message = message,
+            throwable = throwable,
+            targetUrl = targetUrl,
+            source = "AppLogger"
+        )
     }
 
     private fun trimLogFileIfNeeded(file: File) {

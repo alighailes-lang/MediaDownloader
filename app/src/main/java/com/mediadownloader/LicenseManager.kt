@@ -4,9 +4,13 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
 import android.provider.Settings
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -19,6 +23,8 @@ data class LicenseState(
     val expiresAt: Long = 0L,
     val lifetime: Boolean = false,
     val deviceBound: Boolean = false,
+    val activatedAt: Long = 0L,
+    val lastError: String = "",
     val message: String = "No license key activated"
 )
 
@@ -30,11 +36,20 @@ data class LicenseActivationResult(
 object LicenseManager {
     private const val PREFS = "license_manager"
     private const val KEY_LICENSE = "license_key"
+    private const val KEY_ACTIVATED_AT = "activated_at"
+    private const val KEY_ACTIVATED_HASH = "activated_key_hash"
+    private const val KEY_LAST_ERROR = "last_error"
+    private const val MAX_ERROR_LENGTH = 240
+    private const val REVOCATION_CHECK_INTERVAL_MS = 24L * 60L * 60L * 1000L
 
     private var prefs: SharedPreferences? = null
     private var cachedRawKey: String? = null
     private var cachedDeviceHash: String? = null
     private var cachedState: LicenseState? = null
+    private val revocationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val revocationInFlight = mutableSetOf<String>()
+    private var lastRevocationHash: String = ""
+    private var lastRevocationAtMs: Long = 0L
 
     private val _state = MutableStateFlow(LicenseState())
     val state: StateFlow<LicenseState> = _state.asStateFlow()
@@ -51,10 +66,11 @@ object LicenseManager {
             if (cacheStillValid) {
                 val current = cached.copy(hasStoredKey = rawKey.isNotBlank())
                 _state.value = current
+                if (current.isPro) scheduleRevocationCheck(context, rawKey, device)
                 return current
             }
         }
-        return publishEvaluation(rawKey, device, now)
+        return publishEvaluation(context, rawKey, device, now)
     }
 
     @Synchronized
@@ -64,7 +80,9 @@ object LicenseManager {
     fun activate(context: Context, rawKey: String): LicenseActivationResult {
         val normalized = LicenseKeyAlgorithm.normalizeKey(rawKey)
         if (normalized.isEmpty()) {
-            return LicenseActivationResult(false, "Paste a license key first")
+            val message = "Paste a license key first"
+            recordLastError(context, message)
+            return LicenseActivationResult(false, message)
         }
         val device = deviceHash(context)
         val now = System.currentTimeMillis() / 1000L
@@ -75,20 +93,47 @@ object LicenseManager {
             now = now
         )
         if (!evaluated.isPro) {
-            return LicenseActivationResult(false, evaluated.message)
+            val sanitized = recordLastError(context, evaluated.message)
+            return LicenseActivationResult(false, sanitized)
         }
-        preferences(context).edit().putString(KEY_LICENSE, normalized).apply()
-        cache(normalized, device, evaluated)
-        _state.value = evaluated
-        return LicenseActivationResult(true, evaluated.message)
+        val store = preferences(context)
+        val keyHash = LicenseKeyAlgorithm.fingerprint(normalized)
+        val existingActivatedAt = if (store.getString(KEY_ACTIVATED_HASH, "") == keyHash) {
+            store.getLong(KEY_ACTIVATED_AT, 0L)
+        } else {
+            0L
+        }
+        val activatedAt = if (existingActivatedAt > 0L) existingActivatedAt else now
+        val activated = evaluated.copy(
+            hasStoredKey = true,
+            activatedAt = activatedAt,
+            lastError = ""
+        )
+        store.edit()
+            .putString(KEY_LICENSE, normalized)
+            .putString(KEY_ACTIVATED_HASH, keyHash)
+            .putLong(KEY_ACTIVATED_AT, activatedAt)
+            .remove(KEY_LAST_ERROR)
+            .apply()
+        cache(normalized, device, activated)
+        _state.value = activated
+        scheduleRevocationCheck(context, normalized, device)
+        return LicenseActivationResult(true, activated.message)
     }
 
     @Synchronized
     fun clear(context: Context): LicenseState {
-        preferences(context).edit().remove(KEY_LICENSE).apply()
+        preferences(context).edit()
+            .remove(KEY_LICENSE)
+            .remove(KEY_ACTIVATED_AT)
+            .remove(KEY_ACTIVATED_HASH)
+            .remove(KEY_LAST_ERROR)
+            .apply()
         cachedRawKey = null
         cachedDeviceHash = null
         cachedState = null
+        lastRevocationHash = ""
+        lastRevocationAtMs = 0L
         val cleared = LicenseState(
             isPro = false,
             hasStoredKey = false,
@@ -132,19 +177,43 @@ object LicenseManager {
         return deviceHash(context).take(length.coerceIn(1, 64))
     }
 
+    @Synchronized
     private fun publishEvaluation(
+        context: Context,
         rawKey: String,
         device: String,
         now: Long
     ): LicenseState {
-        val evaluated = evaluate(
+        val store = preferences(context)
+        val activatedAt = if (rawKey.isBlank()) {
+            0L
+        } else {
+            val storedHash = store.getString(KEY_ACTIVATED_HASH, "").orEmpty()
+            if (storedHash == LicenseKeyAlgorithm.fingerprint(rawKey)) {
+                store.getLong(KEY_ACTIVATED_AT, 0L)
+            } else {
+                0L
+            }
+        }
+        val storedError = store.getString(KEY_LAST_ERROR, "").orEmpty()
+        var evaluated = evaluate(
             rawKey = rawKey,
             device = device,
             hasStoredKey = rawKey.isNotBlank(),
-            now = now
+            now = now,
+            activatedAt = activatedAt,
+            lastError = storedError
         )
+        if (rawKey.isNotBlank() && !evaluated.isPro) {
+            val sanitized = sanitizeError(evaluated.message)
+            if (sanitized != storedError) {
+                store.edit().putString(KEY_LAST_ERROR, sanitized).apply()
+            }
+            evaluated = evaluated.copy(lastError = sanitized)
+        }
         cache(rawKey, device, evaluated)
         _state.value = evaluated
+        if (evaluated.isPro) scheduleRevocationCheck(context, rawKey, device)
         return evaluated
     }
 
@@ -158,12 +227,16 @@ object LicenseManager {
         rawKey: String,
         device: String,
         hasStoredKey: Boolean,
-        now: Long
+        now: Long,
+        activatedAt: Long = 0L,
+        lastError: String = ""
     ): LicenseState {
         if (rawKey.isBlank()) {
             return LicenseState(
                 isPro = false,
                 hasStoredKey = false,
+                activatedAt = 0L,
+                lastError = lastError,
                 message = "No license key activated"
             )
         }
@@ -189,6 +262,8 @@ object LicenseManager {
                     expiresAt = payload.exp,
                     lifetime = payload.isLifetime,
                     deviceBound = payload.isDeviceBound,
+                    activatedAt = activatedAt,
+                    lastError = lastError,
                     message = "Pro license active $expiryText$deviceText"
                 )
             }
@@ -204,6 +279,8 @@ object LicenseManager {
                     expiresAt = payload?.exp ?: 0L,
                     lifetime = payload?.isLifetime ?: false,
                     deviceBound = payload?.isDeviceBound ?: false,
+                    activatedAt = activatedAt,
+                    lastError = lastError,
                     message = if (payload != null && verification.reason == "License has expired") {
                         "License expired$expiryText"
                     } else {
@@ -212,6 +289,102 @@ object LicenseManager {
                 )
             }
         }
+    }
+
+    @Synchronized
+    private fun recordLastError(context: Context, message: String): String {
+        val sanitized = sanitizeError(message)
+        val store = preferences(context)
+        store.edit().putString(KEY_LAST_ERROR, sanitized).apply()
+        val current = _state.value
+        val updated = current.copy(lastError = sanitized)
+        if (updated != current) {
+            _state.value = updated
+            cachedState = cachedState?.copy(lastError = sanitized)
+        }
+        return sanitized
+    }
+
+    private fun sanitizeError(message: String): String {
+        return LogSanitizer.sanitize(message, includeUrls = false).trim().take(MAX_ERROR_LENGTH)
+    }
+
+    @Synchronized
+    private fun scheduleRevocationCheck(context: Context, rawKey: String, device: String) {
+        val endpoint = BuildConfig.REVOCATION_ENDPOINT.trim()
+        if (endpoint.isEmpty() || rawKey.isBlank()) return
+        val appContext = context.applicationContext
+        if (!NetworkStatus.isOnline(appContext)) return
+        val keyHash = LicenseKeyAlgorithm.fingerprint(rawKey)
+        val now = System.currentTimeMillis()
+        if (keyHash == lastRevocationHash &&
+            now >= lastRevocationAtMs &&
+            now - lastRevocationAtMs < REVOCATION_CHECK_INTERVAL_MS
+        ) {
+            return
+        }
+        if (!revocationInFlight.add(keyHash)) return
+        lastRevocationHash = keyHash
+        lastRevocationAtMs = now
+        revocationScope.launch {
+            try {
+                val result = try {
+                    LicenseRevocationClient.check(endpoint, rawKey)
+                } catch (error: Exception) {
+                    RevocationResult.Unavailable(error.message ?: error.javaClass.simpleName)
+                }
+                applyRevocationResult(appContext, rawKey, device, result)
+            } finally {
+                synchronized(this@LicenseManager) {
+                    revocationInFlight.remove(keyHash)
+                }
+            }
+        }
+    }
+
+    private fun applyRevocationResult(
+        context: Context,
+        rawKey: String,
+        device: String,
+        result: RevocationResult
+    ): Boolean {
+        val revokedNow = synchronized(this) {
+            val store = preferences(context)
+            val storedKey = store.getString(KEY_LICENSE, "").orEmpty()
+            if (LicenseKeyAlgorithm.normalizeKey(storedKey) !=
+                LicenseKeyAlgorithm.normalizeKey(rawKey)
+            ) {
+                return@synchronized false
+            }
+            if (cachedDeviceHash != null && cachedDeviceHash != device) {
+                return@synchronized false
+            }
+            when (result) {
+                RevocationResult.NotRevoked -> false
+                RevocationResult.Revoked -> {
+                    val current = _state.value
+                    if (!current.isPro) {
+                        false
+                    } else {
+                        val revoked = current.copy(
+                            isPro = false,
+                            plan = "free",
+                            lastError = "License revoked",
+                            message = "License revoked"
+                        )
+                        cache(rawKey, device, revoked)
+                        _state.value = revoked
+                        true
+                    }
+                }
+                is RevocationResult.Unavailable -> {
+                    recordLastError(context, result.reason)
+                    false
+                }
+            }
+        }
+        if (revokedNow) ProManager.onLicenseRevoked()
+        return revokedNow
     }
 
     private fun preferences(context: Context): SharedPreferences {

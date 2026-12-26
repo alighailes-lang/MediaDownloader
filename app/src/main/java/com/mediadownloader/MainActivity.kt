@@ -25,6 +25,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppLogger.init(filesDir)
+        CrashAndErrorReporter.init(applicationContext)
         incomingText.value = extractSharedText(intent)
 
         val perms = mutableListOf<String>()

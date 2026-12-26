@@ -74,6 +74,9 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
     val queue = uiState.queue
 
     val showUpgradeDialog: (Feature?, String) -> Unit = { feature, message ->
+        if (feature != null || message.isNotBlank()) {
+            BreadcrumbTracker.record("pro_gate_hit", feature?.name ?: "daily_limit")
+        }
         upgradeFeature = feature
         upgradeMessage = message
         showUpgrade = true
@@ -122,6 +125,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                         refreshCookies()
                     }
                 } catch (e: Exception) {
+                    AppLogger.reportError("Cookies import failed", e)
                     cookiesMessage = "Import failed: ${e.message ?: "unknown error"}"
                 }
             }
@@ -166,6 +170,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                         if (previewProcessId == pid) {
                             previewInfo = null
                             previewStatus = "Preview failed: ${e.message ?: "unknown error"}"
+                            AppLogger.reportError("Preview failed", e, raw)
                         }
                     } finally {
                         if (previewProcessId == pid) {
@@ -193,6 +198,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
     }
 
     LaunchedEffect(Unit) {
+        BreadcrumbTracker.record("screen_open", "main")
         withContext(Dispatchers.Default) { ProManager.initialize(context) }
         val lastErrors = withContext(Dispatchers.IO) { AppLogger.getLastErrors(5) }
         if (!DownloadState.state.value.isRunning) {
@@ -207,6 +213,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
     }
 
     LaunchedEffect(urlText) {
+        CrashAndErrorReporter.setTargetUrl(urlText)
         if (previewProcessId != null) {
             previewProcessId?.let { DownloadEngine.cancel(it) }
             previewProcessId = null
@@ -402,6 +409,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                 OutlinedButton(
                     onClick = {
                         val clip = clipboard.getText()?.text
+                        BreadcrumbTracker.record("url_paste", if (clip.isNullOrBlank()) "empty" else "clipboard")
                         if (!clip.isNullOrBlank()) urlText = clip
                     },
                     modifier = Modifier.weight(1f)
@@ -410,6 +418,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                 }
                 OutlinedButton(
                     onClick = {
+                        BreadcrumbTracker.record("url_clear")
                         urlText = ""
                         DownloadState.update {
                             if (it.isRunning) it else it.copy(progress = 0f, statusText = "Ready")
@@ -427,15 +436,28 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 FilledTonalButton(
-                    onClick = { startPreview() },
+                    onClick = {
+                        BreadcrumbTracker.record("preview_tap")
+                        startPreview()
+                    },
                     enabled = previewReady && !previewLoading && !isRunning
                 ) {
                     Text(if (previewLoading) "Loading..." else "Preview")
                 }
-                OutlinedButton(onClick = { showSettings = true }) {
+                OutlinedButton(
+                    onClick = {
+                        BreadcrumbTracker.record("screen_open", "settings")
+                        showSettings = true
+                    }
+                ) {
                     Text("Settings")
                 }
-                OutlinedButton(onClick = { showUpgradeDialog(null, "") }) {
+                OutlinedButton(
+                    onClick = {
+                        BreadcrumbTracker.record("screen_open", if (isPro) "license" else "upgrade")
+                        showUpgradeDialog(null, "")
+                    }
+                ) {
                     Text(if (isPro) "License" else "Upgrade")
                 }
                 OutlinedButton(
@@ -443,6 +465,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                         if (!isPro && !cookiesEnabled) {
                             showUpgradeDialog(Feature.COOKIES, "")
                         } else {
+                            BreadcrumbTracker.record("screen_open", "cookies")
                             showCookiesDialog = true
                         }
                     }
@@ -454,7 +477,12 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                     }
                     ProLabel("Cookies$suffix", !isPro)
                 }
-                OutlinedButton(onClick = { showLegal = true }) {
+                OutlinedButton(
+                    onClick = {
+                        BreadcrumbTracker.record("screen_open", "about")
+                        showLegal = true
+                    }
+                ) {
                     Text("About / Diagnostics")
                 }
             }
@@ -518,7 +546,10 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                 listOf("Auto", "TikTok", "YouTube", "Facebook", "WebPage").forEach { label ->
                     FilterChip(
                         selected = selectedPlatform == label,
-                        onClick = { selectedPlatform = label },
+                        onClick = {
+                            selectedPlatform = label
+                            BreadcrumbTracker.record("platform_selected", label)
+                        },
                         label = { Text(label) }
                     )
                 }
@@ -539,6 +570,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                                 showUpgradeDialog(modeFeature, "")
                             } else {
                                 selectedMode = mode
+                                BreadcrumbTracker.record("mode_selected", mode.name)
                             }
                         },
                         label = { ProLabel(label, locked) }
@@ -559,7 +591,10 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                     listOf(1, 2, 3).forEach { depth ->
                         FilterChip(
                             selected = crawlDepth == depth,
-                            onClick = { crawlDepth = depth },
+                            onClick = {
+                                crawlDepth = depth
+                                BreadcrumbTracker.record("crawl_depth_selected", depth.toString())
+                            },
                             label = { Text("$depth") }
                         )
                     }
@@ -576,7 +611,10 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                     listOf(10, 20, 30, 50).forEach { pages ->
                         FilterChip(
                             selected = crawlMaxPages == pages,
-                            onClick = { crawlMaxPages = pages },
+                            onClick = {
+                                crawlMaxPages = pages
+                                BreadcrumbTracker.record("crawl_max_pages_selected", pages.toString())
+                            },
                             label = { Text("$pages") }
                         )
                     }
@@ -601,6 +639,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                                     showUpgradeDialog(qualityFeature, "")
                                 } else {
                                     selectedQuality = quality
+                                    BreadcrumbTracker.record("quality_selected", quality)
                                 }
                             },
                             label = { ProLabel(quality, locked) }
@@ -633,7 +672,12 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                     Box(modifier = Modifier.weight(1f)) {
                         OutlinedTextField(
                             value = trimStart,
-                            onValueChange = { if (isPro) trimStart = it },
+                            onValueChange = {
+                                if (isPro) {
+                                    trimStart = it
+                                    BreadcrumbTracker.record("trim_start_changed")
+                                }
+                            },
                             label = { Text("Start") },
                             placeholder = { Text("00:00:10") },
                             singleLine = true,
@@ -651,7 +695,12 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                     Box(modifier = Modifier.weight(1f)) {
                         OutlinedTextField(
                             value = trimEnd,
-                            onValueChange = { if (isPro) trimEnd = it },
+                            onValueChange = {
+                                if (isPro) {
+                                    trimEnd = it
+                                    BreadcrumbTracker.record("trim_end_changed")
+                                }
+                            },
                             label = { Text("End") },
                             placeholder = { Text("00:01:00") },
                             singleLine = true,
@@ -680,6 +729,10 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                                 showUpgradeDialog(Feature.COMPRESS, "")
                             } else {
                                 compressEnabled = !compressEnabled
+                                BreadcrumbTracker.record(
+                                    "compress_toggled",
+                                    if (compressEnabled) "on" else "off"
+                                )
                             }
                         },
                         label = { ProLabel("Compress", compressLocked) }
@@ -703,6 +756,10 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                                 showUpgradeDialog(Feature.BATCH_QUEUE, "")
                             } else {
                                 playlistEnabled = !playlistEnabled
+                                BreadcrumbTracker.record(
+                                    "playlist_toggled",
+                                    if (playlistEnabled) "on" else "off"
+                                )
                             }
                         },
                         label = { ProLabel("Playlist", playlistLocked) }
@@ -726,7 +783,10 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                 ).forEach { (policy, label) ->
                     FilterChip(
                         selected = duplicatePolicy == policy,
-                        onClick = { duplicatePolicy = policy },
+                        onClick = {
+                            duplicatePolicy = policy
+                            BreadcrumbTracker.record("conflict_policy_selected", policy.name)
+                        },
                         label = { Text(label) }
                     )
                 }
@@ -740,6 +800,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
         ) {
             Button(
                 onClick = {
+                    BreadcrumbTracker.record("download_tap")
                     val raw = urlText.trim()
                     if (raw.isBlank()) {
                         DownloadState.setStatus("Please enter a URL first")
@@ -882,17 +943,20 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
 
         OutlinedButton(
             onClick = {
+                BreadcrumbTracker.record("update_ytdlp_tap")
                 scope.launch {
                     DownloadState.setStatus("Updating yt-dlp...")
                     try {
                         withContext(Dispatchers.IO) {
                             DownloadEngine.updateYoutubeDL(context)
                         }
+                        BreadcrumbTracker.record("update_ytdlp_success")
                         DownloadState.setStatus("yt-dlp updated")
                     } catch (e: Exception) {
                         val msg = e.message ?: "Update failed"
+                        BreadcrumbTracker.record("update_ytdlp_error")
                         val latestErrors = withContext(Dispatchers.IO) {
-                            AppLogger.log(msg)
+                            AppLogger.reportError("Update yt-dlp failed", e, urlText)
                             AppLogger.getLastErrors(5)
                         }
                         DownloadState.setErrors(latestErrors)
@@ -1014,6 +1078,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                                                             )
                                                         }
                                                     } catch (e: Exception) {
+                                                        AppLogger.reportError("ZIP export failed", e, entry.url)
                                                         DownloadState.setStatus(
                                                             "ZIP export failed: ${e.message ?: "unknown error"}"
                                                         )
@@ -1167,6 +1232,7 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                                         cookiesMessage = "Cookies saved"
                                         refreshCookies()
                                     } catch (e: Exception) {
+                                        AppLogger.reportError("Cookies save failed", e)
                                         cookiesMessage = "Save failed: ${e.message ?: "unknown error"}"
                                     }
                                 }
@@ -1271,6 +1337,13 @@ fun MediaDownloaderScreen(initialUrl: String = "") {
                 settings = updated
                 showSettings = false
                 AppSettings.save(context, updated)
+                if (!updated.errorReportingEnabled) {
+                    CrashAndErrorReporter.clearQueue(context)
+                    CrashAndErrorReporter.clearTargetUrl()
+                    BreadcrumbTracker.clear()
+                } else {
+                    CrashAndErrorReporter.flushIfNeeded(context)
+                }
             }
         )
     }

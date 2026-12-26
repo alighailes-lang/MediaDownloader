@@ -673,7 +673,10 @@ object DownloadEngine {
                                 result.summary()
                             }
                             warnings.add(warning)
-                            AppLogger.log("$safeLogUrl: ${LogSanitizer.sanitize(warning, includeUrls = true)}")
+                            AppLogger.reportError(
+                                message = "$safeLogUrl: ${LogSanitizer.sanitize(warning, includeUrls = true)}",
+                                targetUrl = url
+                            )
                         }
                     }
                     val doneMessage = if (warnings.isNotEmpty()) {

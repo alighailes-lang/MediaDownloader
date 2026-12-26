@@ -14,6 +14,21 @@ val commercialVersionCode: Int =
         ?.toIntOrNull()
         ?: 18
 
+fun configurableValue(envName: String, propertyName: String): String {
+    return providers.environmentVariable(envName).orNull?.trim()?.takeIf { it.isNotEmpty() }
+        ?: providers.gradleProperty(propertyName).orNull?.trim()?.takeIf { it.isNotEmpty() }
+        ?: providers.gradleProperty(envName).orNull?.trim()?.takeIf { it.isNotEmpty() }
+        ?: ""
+}
+
+fun buildConfigString(value: String): String {
+    return "\"${value.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+}
+
+val telemetryEndpoint: String = configurableValue("TELEMETRY_ENDPOINT", "telemetryEndpoint")
+val revocationEndpoint: String = configurableValue("REVOCATION_ENDPOINT", "revocationEndpoint")
+val errorReportEndpoint: String = configurableValue("ERROR_REPORT_ENDPOINT", "errorReportEndpoint")
+
 val keystorePath: String? = providers.environmentVariable("KEYSTORE_PATH").orNull
     ?.takeIf { it.isNotBlank() }
 val releaseKeystoreFile = keystorePath?.let { file(it) }
@@ -41,6 +56,9 @@ android {
         targetSdk = 35
         versionCode = commercialVersionCode
         versionName = commercialVersionName
+        buildConfigField("String", "TELEMETRY_ENDPOINT", buildConfigString(telemetryEndpoint))
+        buildConfigField("String", "REVOCATION_ENDPOINT", buildConfigString(revocationEndpoint))
+        buildConfigField("String", "ERROR_REPORT_ENDPOINT", buildConfigString(errorReportEndpoint))
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")

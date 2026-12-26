@@ -1,6 +1,7 @@
 package com.mediadownloader
 
 import org.json.JSONObject
+import java.security.MessageDigest
 import java.util.Locale
 
 data class LicensePayload(
@@ -44,6 +45,16 @@ object LicenseKeyAlgorithm {
 
     fun normalizeKey(rawKey: String): String {
         return rawKey.filterNot { it.isWhitespace() }
+    }
+
+    fun fingerprint(rawKey: String): String {
+        val normalized = normalizeKey(rawKey)
+        if (normalized.isEmpty()) return ""
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(normalized.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { byte ->
+            (byte.toInt() and 0xFF).toString(16).padStart(2, '0')
+        }
     }
 
     fun verify(

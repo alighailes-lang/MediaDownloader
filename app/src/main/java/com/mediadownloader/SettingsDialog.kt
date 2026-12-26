@@ -53,6 +53,7 @@ fun SettingsDialog(
     var subtitleLangs by remember(initial) { mutableStateOf(initial.subtitleLangs) }
     var embedAudioMetadata by remember(initial) { mutableStateOf(initial.embedAudioMetadata) }
     var crawlExcludePaths by remember(initial) { mutableStateOf(initial.crawlExcludePaths) }
+    var errorReportingEnabled by remember(initial) { mutableStateOf(initial.errorReportingEnabled) }
     var clearingCache by remember { mutableStateOf(false) }
     var cacheMessage by remember { mutableStateOf("") }
     var freeSpace by remember { mutableStateOf(StorageHelper.availableDownloadBytes()) }
@@ -100,6 +101,26 @@ fun SettingsDialog(
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Switch(checked = autoPreview, onCheckedChange = { autoPreview = it })
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Share error reports",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Text(
+                            text = "Sanitized crash reports and action breadcrumbs; queued offline.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = errorReportingEnabled,
+                        onCheckedChange = { errorReportingEnabled = it }
+                    )
                 }
 
                 Text("Concurrent downloads", style = MaterialTheme.typography.labelLarge)
@@ -265,7 +286,8 @@ fun SettingsDialog(
                             downloadSubtitles = isPro && downloadSubtitles,
                             subtitleLangs = subtitleLangs.trim().ifBlank { "ar,en" },
                             embedAudioMetadata = embedAudioMetadata,
-                            crawlExcludePaths = crawlExcludePaths.trim()
+                            crawlExcludePaths = crawlExcludePaths.trim(),
+                            errorReportingEnabled = errorReportingEnabled
                         )
                     )
                 }

@@ -100,5 +100,47 @@ class LogSanitizerTest {
             "LicenseKey=[redacted]",
             LogSanitizer.sanitize("LicenseKey: secret-value")
         )
+        assertEquals(
+            "license=[redacted]",
+            LogSanitizer.sanitize("license: MDPRO1-eyJ2IjoxfQ==.c2lnbmF0dXJl==")
+        )
+    }
+
+    @Test
+    fun additionalTokenAndKeyHeadersAreRedacted() {
+        assertEquals(
+            "X-API-Key: [redacted]",
+            LogSanitizer.sanitize("X-API-Key: sk-live-abcdefghijklmnopqrstuvwxyz")
+        )
+        assertEquals(
+            "X-Auth-Token: [redacted]",
+            LogSanitizer.sanitize("X-Auth-Token: abcdef1234567890")
+        )
+        assertEquals(
+            "token: [redacted]",
+            LogSanitizer.sanitize("token: secret-token-value")
+        )
+        assertEquals(
+            "Using [redacted-token]",
+            LogSanitizer.sanitize("Using ghp_abcdefghijklmnopqrstuvwxyz123456")
+        )
+        assertEquals(
+            "JWT [redacted-token]",
+            LogSanitizer.sanitize("JWT eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop")
+        )
+    }
+
+    @Test
+    fun camelCaseAndJsonSecretFieldsAreRedacted() {
+        assertEquals(
+            """{"accessToken":"[redacted]","client_secret":"[redacted]","ok":true}""",
+            LogSanitizer.sanitize(
+                """{"accessToken":"abc123","client_secret":"shh","ok":true}"""
+            )
+        )
+        assertEquals(
+            "idToken=[redacted] auth_token=[redacted]",
+            LogSanitizer.sanitize("idToken=abc123 auth_token=def456")
+        )
     }
 }
