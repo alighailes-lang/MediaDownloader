@@ -81,7 +81,8 @@ class ErrorReporterTest {
             breadcrumbs = listOf(Breadcrumb(1000L, "download_tap", "")),
             pkg = "com.mediadownloader",
             versionCode = 18,
-            plan = "pro"
+            plan = "pro",
+            deviceHashPrefix = "0123456789abcdef"
         )
 
         val json = JSONObject(ErrorReportEncoder.encode(report))
@@ -92,6 +93,7 @@ class ErrorReporterTest {
         assertEquals("com.mediadownloader", json.getString("pkg"))
         assertEquals(18, json.getInt("versionCode"))
         assertEquals("pro", json.getString("plan"))
+        assertEquals("0123456789abcdef", json.getString("deviceHashPrefix"))
         assertEquals("https://example.com/watch?v=9", json.getString("url"))
         assertEquals("video", json.getString("url_kind"))
         assertFalse(json.getString("message").contains("eyJ"))
@@ -117,7 +119,8 @@ class ErrorReporterTest {
             },
             pkg = "com.mediadownloader",
             versionCode = 18,
-            plan = "free"
+            plan = "free",
+            deviceHashPrefix = "0123456789abcdef"
         )
 
         val encoded = ErrorReportEncoder.encode(report)

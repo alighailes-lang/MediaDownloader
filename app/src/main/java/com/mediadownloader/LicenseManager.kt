@@ -329,7 +329,7 @@ object LicenseManager {
         revocationScope.launch {
             try {
                 val result = try {
-                    LicenseRevocationClient.check(endpoint, rawKey)
+                    LicenseRevocationClient.check(endpoint, rawKey, deviceHashPrefix(context))
                 } catch (error: Exception) {
                     RevocationResult.Unavailable(error.message ?: error.javaClass.simpleName)
                 }

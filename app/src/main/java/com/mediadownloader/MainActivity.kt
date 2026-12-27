@@ -26,6 +26,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         AppLogger.init(filesDir)
         CrashAndErrorReporter.init(applicationContext)
+        ProManager.initialize(this)
         incomingText.value = extractSharedText(intent)
 
         val perms = mutableListOf<String>()
@@ -68,6 +69,13 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         incomingText.value = extractSharedText(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        TelemetryClient.pingIfDue(this)
+        TelemetryClient.flushPingQueue(this)
+        CrashAndErrorReporter.flushIfNeeded(this)
     }
 
     private fun extractSharedText(intent: Intent?): String {

@@ -35,7 +35,7 @@ object LicenseKeyAlgorithm {
     const val PREFIX = "MDPRO1-"
     const val VERSION = 1
     const val PLAN_PRO = "pro"
-    const val PUBLIC_KEY_BASE64URL = "ScBD9_-CXuHPnIKUdoOXIiFNAvK22XY1fuQvJvzebLI"
+    const val PUBLIC_KEY_BASE64URL = "PwwRG6CcC-tXzVfBi_dub32_txRt4H54HANuCI3Bh7w"
 
     private const val MAX_KEY_LENGTH = 4096
     private const val BASE64URL_CHARS =

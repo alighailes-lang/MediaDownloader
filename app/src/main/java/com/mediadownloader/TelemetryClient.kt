@@ -50,6 +50,11 @@ object TelemetryClient {
     private const val TIMEOUT_SECONDS = 3L
     private const val CALL_TIMEOUT_SECONDS = 5L
 
+    // Persistent retry queue for offline pings
+    private const val PING_QUEUE_PREFS = "telemetry_queue"
+    private const val KEY_PENDING_PINGS = "pending_pings"
+    private const val MAX_PENDING_PINGS = 10
+
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val client = OkHttpClient.Builder()
         .connectTimeout(TIMEOUT_SECONDS, TimeUnit.SECONDS)
@@ -86,10 +91,77 @@ object TelemetryClient {
                     .url(endpoint)
                     .post(payload.toJson().toString().toRequestBody(jsonMediaType))
                     .build()
-                client.newCall(request).execute().use { }
+                val delivered = try {
+                    client.newCall(request).execute().use { response -> response.isSuccessful }
+                } catch (_: Exception) {
+                    false
+                }
+                if (!delivered) {
+                    // Persist for retry when back online
+                    val queuePrefs = pingQueuePrefs(appContext)
+                    savePingToQueue(queuePrefs, payload)
+                }
             } catch (_: Exception) {
             }
         }
+    }
+
+    /** Flush any pending pings that were queued while offline. Safe to call from UI thread. */
+    fun flushPingQueue(context: Context) {
+        val appContext = context.applicationContext
+        val endpoint = BuildConfig.TELEMETRY_ENDPOINT.trim()
+        if (endpoint.isEmpty()) return
+        if (!NetworkStatus.isOnline(appContext)) return
+
+        val prefs = pingQueuePrefs(appContext)
+        val pending = readPingQueue(prefs)
+        if (pending.isEmpty()) return
+
+        val toRemove = mutableListOf<String>()
+        for (payloadJson in pending) {
+            val body = payloadJson.toRequestBody(jsonMediaType)
+            val request = Request.Builder()
+                .url(endpoint)
+                .post(body)
+                .build()
+            val delivered = try {
+                client.newCall(request).execute().use { response -> response.isSuccessful }
+            } catch (_: Exception) {
+                false
+            }
+            if (delivered) {
+                toRemove.add(payloadJson)
+            } else {
+                break // Stop on first failure; keep the rest for the next flush
+            }
+        }
+
+        if (toRemove.isNotEmpty()) {
+            removePingsFromQueue(prefs, toRemove)
+        }
+    }
+
+    private fun pingQueuePrefs(context: Context): SharedPreferences {
+        return context.getSharedPreferences(PING_QUEUE_PREFS, Context.MODE_PRIVATE)
+    }
+
+    private fun savePingToQueue(prefs: SharedPreferences, payload: TelemetryPayload) {
+        val existing = readPingQueue(prefs)
+        val updated = existing + payload.toJson().toString()
+        val bounded = if (updated.size > MAX_PENDING_PINGS) updated.takeLast(MAX_PENDING_PINGS) else updated
+        prefs.edit().putString(KEY_PENDING_PINGS, updated.joinToString(",")).apply()
+    }
+
+    private fun readPingQueue(prefs: SharedPreferences): List<String> {
+        val raw = prefs.getString(KEY_PENDING_PINGS, "").orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return raw.split(",").filter { it.isNotBlank() }
+    }
+
+    private fun removePingsFromQueue(prefs: SharedPreferences, toRemove: List<String>) {
+        val existing = readPingQueue(prefs)
+        val updated = existing.filter { !toRemove.contains(it) }
+        prefs.edit().putString(KEY_PENDING_PINGS, updated.joinToString(",")).apply()
     }
 
     private fun installId(prefs: SharedPreferences): String {

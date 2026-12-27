@@ -28,6 +28,7 @@ data class ErrorReport(
     val pkg: String,
     val versionCode: Int,
     val plan: String,
+    val deviceHashPrefix: String = "",
     val stackTrace: String = "",
     val targetUrl: String = "",
     val breadcrumbs: List<Breadcrumb> = emptyList()
@@ -64,6 +65,7 @@ object ErrorReportEncoder {
             put("pkg", report.pkg.take(120))
             put("versionCode", report.versionCode)
             put("plan", report.plan.take(24))
+            put("deviceHashPrefix", report.deviceHashPrefix.take(64))
         }
         var encoded = root.toString()
         if (byteSize(encoded) <= MAX_REPORT_BYTES) return encoded
@@ -88,6 +90,7 @@ object ErrorReportEncoder {
             put("pkg", report.pkg.take(80))
             put("versionCode", report.versionCode)
             put("plan", report.plan.take(24))
+            put("deviceHashPrefix", report.deviceHashPrefix.take(64))
         }
         encoded = minimal.toString()
         if (byteSize(encoded) <= MAX_REPORT_BYTES) return encoded
@@ -218,6 +221,7 @@ object CrashAndErrorReporter {
                 pkg = context.packageName,
                 versionCode = BuildConfig.VERSION_CODE,
                 plan = if (ProManager.isPro.value) "pro" else "free",
+                deviceHashPrefix = LicenseManager.deviceHashPrefix(context),
                 stackTrace = throwable?.stackTraceToString().orEmpty(),
                 targetUrl = effectiveUrl,
                 breadcrumbs = BreadcrumbTracker.snapshot()
@@ -241,6 +245,7 @@ object CrashAndErrorReporter {
                 pkg = context.packageName,
                 versionCode = BuildConfig.VERSION_CODE,
                 plan = if (ProManager.isPro.value) "pro" else "free",
+                deviceHashPrefix = LicenseManager.deviceHashPrefix(context),
                 stackTrace = throwable.stackTraceToString(),
                 targetUrl = lastTargetUrl,
                 breadcrumbs = BreadcrumbTracker.snapshot()
@@ -382,7 +387,10 @@ object CrashAndErrorReporter {
                 ?: return
             manager.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    appContext?.let { scheduleFlush(it) }
+                    appContext?.let { ctx ->
+                        scheduleFlush(ctx)
+                        TelemetryClient.flushPingQueue(ctx)
+                    }
                 }
 
                 override fun onCapabilitiesChanged(
@@ -390,7 +398,10 @@ object CrashAndErrorReporter {
                     networkCapabilities: NetworkCapabilities
                 ) {
                     if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
-                        appContext?.let { scheduleFlush(it) }
+                        appContext?.let { ctx ->
+                            scheduleFlush(ctx)
+                            TelemetryClient.flushPingQueue(ctx)
+                        }
                     }
                 }
             })

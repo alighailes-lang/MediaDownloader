@@ -24,13 +24,14 @@ internal object LicenseRevocationClient {
         .retryOnConnectionFailure(false)
         .build()
 
-    fun check(endpoint: String, rawKey: String): RevocationResult {
+    fun check(endpoint: String, rawKey: String, deviceHashPrefix: String): RevocationResult {
         val keyHash = LicenseKeyAlgorithm.fingerprint(rawKey)
         if (keyHash.isEmpty()) return RevocationResult.NotRevoked
         val baseUrl = endpoint.trim().toHttpUrlOrNull()
             ?: return RevocationResult.Unavailable("License check endpoint is invalid")
         val url = baseUrl.newBuilder()
             .addQueryParameter("keyHash", keyHash)
+            .addQueryParameter("deviceHashPrefix", deviceHashPrefix)
             .build()
         val request = Request.Builder()
             .url(url)
