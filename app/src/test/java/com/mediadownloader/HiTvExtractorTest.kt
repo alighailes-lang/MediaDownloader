@@ -91,16 +91,16 @@ class HiTvExtractorTest {
     fun extractStreamUrlFromHtmlFindsM3u8() {
         val result = HiTvExtractor.extractStreamUrlFromHtml(htmlWithStream)
         assertNotNull(result)
-        assertTrue(result!!.endsWith(".m3u8"))
+        assertTrue(result!!.contains(".m3u8"))
         assertTrue(result.contains("cdn.example.com"))
     }
 
     @Test
     fun extractStreamUrlFromHtmlFindsMp4() {
-        val html = '<video src="https://cdn.example.com/video/clip.mp4?token=abc"></video>'
+        val html = """<video src="https://cdn.example.com/video/clip.mp4?token=abc"></video>"""
         val result = HiTvExtractor.extractStreamUrlFromHtml(html)
         assertNotNull(result)
-        assertTrue(result!!.endsWith(".mp4"))
+        assertTrue(result!!.contains(".mp4"))
     }
 
     @Test
@@ -150,13 +150,13 @@ class HiTvExtractorTest {
     @Test
     fun extractQualitiesFromMasterPlaylistReturnsEmptyForNoVariants() {
         val html = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nhttps://cdn.example.com/video.m3u8\n"
-        assertEquals(emptyList(), HiTvExtractor.extractQualitiesFromMasterPlaylist(html))
+        assertEquals(emptyList<Int>(), HiTvExtractor.extractQualitiesFromMasterPlaylist(html))
     }
 
     @Test
     fun extractQualitiesFromMasterPlaylistReturnsEmptyForInvalid() {
-        assertEquals(emptyList(), HiTvExtractor.extractQualitiesFromMasterPlaylist("not a playlist"))
-        assertEquals(emptyList(), HiTvExtractor.extractQualitiesFromMasterPlaylist(""))
+        assertEquals(emptyList<Int>(), HiTvExtractor.extractQualitiesFromMasterPlaylist("not a playlist"))
+        assertEquals(emptyList<Int>(), HiTvExtractor.extractQualitiesFromMasterPlaylist(""))
     }
 
     @Test
@@ -213,7 +213,7 @@ class HiTvExtractorTest {
             title = "Test",
             headers = mapOf("User-Agent" to "test")
         )
-        assertEquals(emptyList(), data.availableQualities)
+        assertEquals(emptyList<Int>(), data.availableQualities)
     }
 
     @Test

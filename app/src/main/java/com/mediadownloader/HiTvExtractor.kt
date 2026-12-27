@@ -2,7 +2,6 @@ package com.mediadownloader
 
 import android.content.Context
 import java.util.concurrent.TimeUnit
-import java.util.regex.Pattern
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -125,20 +124,17 @@ object HiTvExtractor {
     // ---------------------------------------------------------------------------
 
     internal fun extractIframeUrlFromHtml(html: String): String? {
-        val regex = Regex("""<iframe[^>]+src=["']([^"']+)["']""", Pattern.CASE_INSENSITIVE)
+        val regex = Regex("""(?i)<iframe[^>]+src=["']([^"']+)["']""")
         return regex.find(html)?.groupValues?.get(1)?.trim()
     }
 
     internal fun extractStreamUrlFromHtml(html: String): String? {
-        val regex = Regex(
-            """https?://[^"'<>\\s]+\.(?:m3u8|mp4)(?:\?[^"'<>\\s]*)?""",
-            Pattern.CASE_INSENSITIVE
-        )
+        val regex = Regex("""(?i)https?://[^"'<>\\s]+\.(?:m3u8|mp4)(?:\?[^"'<>\\s]*)?""")
         return regex.find(html)?.value
     }
 
     internal fun extractTitleFromHtml(html: String): String {
-        val regex = Regex("""<title>([^<]+)</title>""", Pattern.CASE_INSENSITIVE)
+        val regex = Regex("""(?i)<title>([^<]+)</title>""")
         return regex.find(html)?.groupValues?.get(1)?.trim().orEmpty()
     }
 
@@ -152,7 +148,7 @@ object HiTvExtractor {
         val heights = mutableSetOf<Int>()
         val resolutionRegex = Regex("""RESOLUTION=(\d+)x(\d+)""")
         for (match in resolutionRegex.findAll(m3u8Content)) {
-            val height = match.groupValues[1].toIntOrNull()
+            val height = match.groupValues[2].toIntOrNull()
             if (height != null && height > 0) {
                 heights.add(height)
             }
