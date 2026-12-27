@@ -15,10 +15,10 @@ jobs:
     runs-on: ubuntu-latest
     env:
       COMMERCIAL_VERSION_NAME: ${{ github.event.inputs.version_name || '1.0.0' }}
-      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+      RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+      RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+      RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+      RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
 
     steps:
       - name: Checkout
@@ -34,8 +34,8 @@ jobs:
       - name: Decode Keystore
         run: |
           set -euo pipefail
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
             chmod 600 "$RUNNER_TEMP/release.jks"
             echo "KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
           fi
@@ -45,6 +45,9 @@ jobs:
 
       - name: Run commercial debug unit tests
         run: ./gradlew testCommercialDebugUnitTest
+
+      - name: Run commercial release unit tests
+        run: ./gradlew testCommercialReleaseUnitTest
 
       - name: Build commercial debug APK
         run: ./gradlew assembleCommercialDebug

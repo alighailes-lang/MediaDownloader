@@ -37,7 +37,7 @@ if (!keystorePath.isNullOrBlank() && !hasReleaseSigning) {
     throw GradleException("KEYSTORE_PATH is set but does not point to an existing keystore file")
 }
 if (hasReleaseSigning) {
-    val missingSigningVars = listOf("KEYSTORE_PASSWORD", "KEY_ALIAS", "KEY_PASSWORD")
+    val missingSigningVars = listOf("RELEASE_STORE_PASSWORD", "RELEASE_KEY_ALIAS", "RELEASE_KEY_PASSWORD")
         .filter { providers.environmentVariable(it).orNull.isNullOrBlank() }
     if (missingSigningVars.isNotEmpty()) {
         throw GradleException(
@@ -79,9 +79,9 @@ android {
         if (hasReleaseSigning) {
             create("release") {
                 releaseKeystoreFile?.let { storeFile = it }
-                storePassword = providers.environmentVariable("KEYSTORE_PASSWORD").orNull
-                keyAlias = providers.environmentVariable("KEY_ALIAS").orNull
-                keyPassword = providers.environmentVariable("KEY_PASSWORD").orNull
+                storePassword = providers.environmentVariable("RELEASE_STORE_PASSWORD").orNull
+                keyAlias = providers.environmentVariable("RELEASE_KEY_ALIAS").orNull
+                keyPassword = providers.environmentVariable("RELEASE_KEY_PASSWORD").orNull
             }
         }
     }
