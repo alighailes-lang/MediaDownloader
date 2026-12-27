@@ -543,9 +543,24 @@ object DownloadEngine {
         val isTikTok = url.contains("tiktok.com", ignoreCase = true)
         val safeLogUrl = LogSanitizer.sanitizeUrl(url)
 
+        // Resolve HiTV / Loklok share URLs to direct stream URLs + required headers.
+        var effectiveUrl = url
+        val extraHeaders = mutableMapOf<String, String>()
+        var hiTvTitle: String? = null
+        var hiTvAvailableQualities: List<Int> = emptyList()
+        var isHiTv = false
+        if (HiTvExtractor.isHiTvUrl(url)) {
+            isHiTv = true
+            val hiTvData = HiTvExtractor.resolve(context, url)
+            effectiveUrl = hiTvData.streamUrl
+            extraHeaders.putAll(hiTvData.headers)
+            hiTvTitle = hiTvData.title
+            hiTvAvailableQualities = hiTvData.availableQualities
+        }
+
         try {
-            fun buildRequest(useAria2c: Boolean, fallbackM3u8: Boolean): YoutubeDLRequest {
-                val req = YoutubeDLRequest(url)
+            fun buildRequest(useAria2c: Boolean, fallbackM3u8: Boolean, requestedQuality: String = quality): YoutubeDLRequest {
+                val req = YoutubeDLRequest(effectiveUrl)
                 req.addOption("-P", tempDir.absolutePath)
                 req.addOption("-o", "%(title).60s.%(ext)s")
                 req.addOption("--no-mtime")
@@ -566,7 +581,7 @@ object DownloadEngine {
                     if (fallbackM3u8) {
                         req.addOption("-f", "b[protocol^=m3u8]/best")
                     } else {
-                        qualityFormat(mode, quality)?.let { req.addOption("-f", it) }
+                        qualityFormat(mode, requestedQuality)?.let { req.addOption("-f", it) }
                     }
                 }
                 if (downloadSubtitles && videoMode && mode != DownloadMode.THUMBNAIL) {
@@ -584,12 +599,91 @@ object DownloadEngine {
                     req.addOption("--downloader-args", "aria2c:-x8 -s8 -k1M --async-dns=true --async-dns-server=1.1.1.1,8.8.8.8")
                 }
                 CookiesManager.applyTo(context, req)
+                for ((name, value) in extraHeaders) {
+                    req.addOption("--add-header", "$name: $value")
+                }
                 return req
             }
 
+            fun is403OrExpired(msg: String): Boolean {
+                val lower = msg.lowercase()
+                return lower.contains("403") || lower.contains("forbidden") || lower.contains("expired")
+            }
+
+            fun executeHiTvWithFallback(requestedQuality: String) {
+                val requestedHeight = when (requestedQuality) {
+                    "1080p" -> 1080
+                    "720p" -> 720
+                    "480p" -> 480
+                    else -> null
+                }
+                var lastException: Exception? = null
+                var triedQualities = mutableSetOf<String>()
+
+                // Try the requested quality first (if not already tried)
+                if (requestedQuality != "Best" && requestedHeight != null) {
+                    triedQualities.add(requestedQuality)
+                    try {
+                        YoutubeDL.getInstance().execute(
+                            buildRequest(useAria2c = false, fallbackM3u8 = false, requestedQuality = requestedQuality),
+                            processId
+                        ) { progress, _, line ->
+                            onProgress(downloadProgress(progress), LogSanitizer.sanitize(line, includeUrls = true))
+                        }
+                        return
+                    } catch (e: Exception) {
+                        lastException = e
+                        if (!is403OrExpired(e.message.orEmpty())) throw e
+                    }
+                }
+
+                // Fall back to Auto (best available from HLS master playlist)
+                triedQualities.add("Best")
+                try {
+                    YoutubeDL.getInstance().execute(
+                        buildRequest(useAria2c = false, fallbackM3u8 = false, requestedQuality = "Best"),
+                        processId
+                    ) { progress, _, line ->
+                        onProgress(downloadProgress(progress), LogSanitizer.sanitize(line, includeUrls = true))
+                    }
+                    return
+                } catch (e: Exception) {
+                    lastException = e
+                    if (!is403OrExpired(e.message.orEmpty())) throw e
+                }
+
+                // Try lower available qualities
+                val lowerQualities = hiTvAvailableQualities
+                    .filter { h -> requestedHeight == null || h < requestedHeight }
+                    .sortedDescending()
+                for (h in lowerQualities) {
+                    val q = "${h}p"
+                    if (q in triedQualities) continue
+                    triedQualities.add(q)
+                    try {
+                        YoutubeDL.getInstance().execute(
+                            buildRequest(useAria2c = false, fallbackM3u8 = false, requestedQuality = q),
+                            processId
+                        ) { progress, _, line ->
+                            onProgress(downloadProgress(progress), LogSanitizer.sanitize(line, includeUrls = true))
+                        }
+                        return
+                    } catch (e: Exception) {
+                        lastException = e
+                        if (!is403OrExpired(e.message.orEmpty())) throw e
+                    }
+                }
+
+                throw lastException ?: IllegalStateException("HiTV download failed for all attempted qualities")
+            }
+
             try {
-                YoutubeDL.getInstance().execute(buildRequest(useAria2c = !isTikTok, fallbackM3u8 = false), processId) { progress, _, line ->
-                    onProgress(downloadProgress(progress), LogSanitizer.sanitize(line, includeUrls = true))
+                if (isHiTv && quality != "Best") {
+                    executeHiTvWithFallback(quality)
+                } else {
+                    YoutubeDL.getInstance().execute(buildRequest(useAria2c = !isTikTok, fallbackM3u8 = false), processId) { progress, _, line ->
+                        onProgress(downloadProgress(progress), LogSanitizer.sanitize(line, includeUrls = true))
+                    }
                 }
             } catch (e: YoutubeDL.CanceledException) {
                 throw e
@@ -616,7 +710,7 @@ object DownloadEngine {
             if (downloaded.isEmpty()) {
                 throw IllegalStateException("No output file was created")
             }
-            val title = downloaded.firstOrNull()?.nameWithoutExtension?.ifBlank { url } ?: url
+            val title = downloaded.firstOrNull()?.nameWithoutExtension?.ifBlank { hiTvTitle ?: url } ?: url
             val outputs = mutableListOf<DownloadedOutput>()
             val warnings = mutableListOf<String>()
             var skipped = 0
@@ -718,6 +812,20 @@ object DownloadEngine {
     fun preview(context: Context, url: String, processId: String): PreviewInfo {
         init(context)
         ActiveProcesses.reset(processId)
+
+        // HiTV / Loklok share URLs are not understood by yt-dlp's generic
+        // extractor; resolve them first and return a preview from the resolved data.
+        if (HiTvExtractor.isHiTvUrl(url)) {
+            val hiTvData = HiTvExtractor.resolve(context, url)
+            return PreviewInfo(
+                title = hiTvData.title,
+                durationSeconds = null,
+                uploader = "HiTV",
+                site = "hitv",
+                heights = hiTvData.availableQualities
+            )
+        }
+
         val request = YoutubeDLRequest(url)
         request.addOption("--dump-json")
         request.addOption("--no-playlist")
