@@ -3,6 +3,18 @@
 -keep class com.yausername.** { *; }
 -dontwarn com.yausername.**
 
+# Keep youtubedl-common classes intact (R8 optimize mode can break Kotlin
+# abstract class/interface hierarchies used by ZipUtils/YoutubeDL.init).
+-keep class com.yausername.youtubedl_common.** { *; }
+-keep class com.yausername.youtubedl_common.utils.** { *; }
+-keep class com.yausername.youtubedl_extractor.** { *; }
+-dontwarn com.yausername.youtubedl_common.**
+-dontwarn com.yausername.youtubedl_extractor.**
+
+# Keep Kotlin metadata/reflection classes used by youtubedl-common.
+-keep class kotlin.** { *; }
+-dontwarn kotlin.**
+
 -keep class okhttp3.** { *; }
 -keep class okio.** { *; }
 -dontwarn okhttp3.**
