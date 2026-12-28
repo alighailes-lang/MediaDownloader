@@ -26,3 +26,7 @@
 -keep class org.json.** { *; }
 -keep class com.google.gson.** { *; }
 -dontwarn com.google.gson.**
+
+# Keep Apache Commons IO classes used by ZipUtils.unzip
+-keep class org.apache.commons.io.** { *; }
+-dontwarn org.apache.commons.io.**
